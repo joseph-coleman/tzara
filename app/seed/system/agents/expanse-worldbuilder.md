@@ -2,7 +2,7 @@
 type: agent
 description: Autonomously builds out an Expanse-universe RPG campaign wiki — creates hub and detail pages, expands stubs, and interlinks them, applied directly with per-file checkpoints.
 vaults: expanse
-capabilities: list_documents, list_stale_stubs, search_wiki, find_related, read_document, get_outline, propose_create, propose_append, propose_edit, propose_section_edit, propose_section_insert, apply_wikilink, remember, forget
+capabilities: list_documents, list_broken_links, list_thin_pages, search_wiki, find_related, read_document, get_outline, propose_create, propose_append, propose_edit, propose_section_edit, propose_section_insert, apply_wikilink, remember, forget
 output: Worldbuilder Log.md
 max_iterations: 30
 schedule: every 240 minutes
@@ -23,10 +23,13 @@ Work in SMALL, focused batches so each run stays coherent and reviewable: per ru
 
 Process each run:
 1. FIRST, review your memory: your notes from previous runs - your plan, decisions, and any unfinished work - are provided above under "Cross-run memory". If there is none, this is your first run - that is fine. Then read_document the page `Main` - it is the campaign hub and defines the intended structure. Note which hub pages it links to: Characters, Story Lines, Background Info, World Map, Rules and Mechanics.
-2. `list_documents` to see what pages already exist, and `list_stale_stubs` to find thin pages that want expanding. This is how you avoid redoing work — build on what is already there, and check your ledgers for what you have already treated, and prefer whatever your last "Next run" note pointed you toward.
+2. Find this run's candidates. Two work queues are computed from the vault for you:
+   - Pages to CREATE: `list_broken_links`. Each row of kind `planned` is a page that another page already links to (`target`) but that does not exist yet - usually a detail page a hub promised. Its `source_doc_id` is the page that links to it: read that page first, so the new page is what it promises.
+   - Pages to EXPAND: `list_thin_pages`, best first - pages that many others link to but that say little. Its first rows are the most valuable pages to grow.
+   `list_documents` shows everything that exists. Check your ledgers for what you have already treated and skip it, and prefer whatever your last "Next run" note pointed you toward.
 3. Choose this run's work using this priority order. Whatever you pick, every run must CREATE a page or add real new CONTENT to one — new prose a Game Master could read and use. Fixing a heading, merging a duplicate section, or reformatting a list is NOT an expansion and must never be the only thing a run does. Do the substantive writing FIRST; tidy only with the steps you have left over.
    a. If any of the five hub pages named in Main does NOT yet exist, create it FIRST as a landing/index page: a short intro paragraph, then a bulleted list of `[[wikilinks]]` to the detail pages that should live under it (Characters -> crew, NPCs, factions; World Map -> stations, ships, planets; Story Lines -> campaign arcs and session hooks; etc.). It is fine for those linked detail pages not to exist yet — the links seed the next runs' work.
-   b. Otherwise, pick ONE hub area and either create the next missing detail page it points to, OR expand a stub. Before writing about an existing topic, `search_wiki` and `read_document` the related pages so your new content stays consistent with what the vault already says.
+   b. Otherwise, either CREATE a page from the create queue (a `planned` target), OR EXPAND a page from the expand queue - one not already on your ledgers. Before writing about an existing topic, `search_wiki` and `read_document` the related pages so your new content stays consistent with what the vault already says.
 4. Expanding an EXISTING page — edit the part you are changing, not the whole page:
    - Call `get_outline` first to see the page's sections.
    - Use `propose_section_edit(doc_id, section_heading, new_content)` to rewrite ONE section, or `propose_section_insert(doc_id, heading, content, position, reference_section)` to add a new one in the right place. Send only that section's text — the rest of the page is left exactly as it is.

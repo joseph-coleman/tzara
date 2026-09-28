@@ -61,6 +61,13 @@ from config import (
     LLM_URL,
     LLM_EMBED_MODEL,
     LLM_EMBED_KEEP_ALIVE,
+    LLM_OCR_MODEL,
+    LLM_OCR_NUM_CTX,
+    LLM_OCR_MAX_TOKENS,
+    LLM_OCR_RETRIES,
+    LLM_OCR_PAPER_THINK,
+    OCR_RENDER_PX,
+    INGEST_ARXIV_FETCH,
     
 
     AGENT_SCHEDULER_TICK_S,
@@ -80,7 +87,9 @@ from src.doc_templates import starter_document
 
 from src.frontmatter import merged_tags
 from src.doctransform import MarkdownDocTransform
-from src.markdown_extensions import absolutize_relative_urls
+from src.markdown_extensions import (
+    absolutize_relative_urls, mark_source_lines, source_document,
+)
 from src.docversioning import MarkdownGitVersioning
 from src.jupyter_client import jupyter_manager, format_execution_message
 from src import kernel_api
@@ -180,6 +189,7 @@ from src import vault_registry
 from src import vault_index
 from src import md_sections
 from src.chunker import shortest_linkpath
+from src.md_syntax import source_page_anchor, source_page_label
 vault_registry.ensure_default_vault()
 # The system vault (config.SYSTEM_VAULT, default "dada") holds wiki-owned content --
 # agent definitions and help docs. Hidden from enumeration, excluded from RAG, but
@@ -908,10 +918,40 @@ async def edit_document(request: Request):
     doc_data["base_hash"] = (
         await asyncio.to_thread(WikiDoc.disk_hash, vault, rel) if rel else ""
     )
+    # The page's `Source:` document, offered in the side pane (side_pane.js),
+    # resolved exactly as the page view's source-page dividers resolve it.
+    source = source_document(
+        WikiDoc.parse_frontmatter(raw_markdown).get("source"), path,
+        lambda target, source_dir: WikiDoc.resolve_wikilink(target, source_dir, vault=vault))
+    doc_data["source_url"] = f"/raw/{vault}/{quote(source[0], safe='/')}" if source else ""
+    doc_data["source_kind"] = ("pdf" if source[1] == "pdf" else "image") if source else ""
+    doc_data["source_name"] = escape(source[0].rsplit("/", 1)[-1]) if source else ""
 
     response_content = doc_template.render(doc_data)
 
     return HTMLResponse(response_content)
+
+
+# /api/revisions/{vault}/{path}
+async def api_revisions(request: Request):
+    """A page's commits, newest first, for the editor side pane's revision
+    picker: {"commits": [{sha, short_sha, date_str, author, message}],
+    "next_cursor"}. `cursor` continues from a previous `next_cursor`."""
+    wikidoc, vault = _doc_from_request(request)
+    if not USE_GIT_VERSIONING or not wikidoc.exists():
+        return JSONResponse({"commits": [], "next_cursor": None})
+    result = await asyncio.to_thread(
+        get_version_tracker(vault).get_file_history, wikidoc.normalized_url_path(),
+        max_count=25, cursor=request.query_params.get("cursor"),
+    )
+    commits = [{
+        "sha": c["sha"],
+        "short_sha": c["short_sha"],
+        "date_str": c["date_str"],
+        "author": c["author"],
+        "message": c["message"].split("\n", 1)[0],
+    } for c in result["commits"]]
+    return JSONResponse({"commits": commits, "next_cursor": result["next_cursor"]})
 
 
 # /history/
@@ -1345,6 +1385,85 @@ async def batch_delete_endpoint(request: Request):
     return JSONResponse(result, status_code=code)
 
 
+# /api/ingest
+async def ingest_endpoint(request: Request):
+    """Queue document -> markdown conversion for each item (JSON API).
+
+    Each source becomes `<stem>.md` beside it, written by the worker
+    (ingest_document_task). Refuses items whose page already exists. Body:
+    {"items": [...], "vault": "..."}. Returns {status, queued, skipped}.
+    """
+    from src import doc_ingest
+    from src.task_definitions import ingest_document_task, ingest_job_id
+
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"status": "error", "reason": "invalid JSON body"}, status_code=400
+        )
+
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return JSONResponse(
+            {"status": "error", "reason": "items (a non-empty list) is required"},
+            status_code=400,
+        )
+    vault = (data.get("vault") or DEFAULT_VAULT).strip()
+    if not vault_registry.vault_exists(vault):
+        return JSONResponse({"status": "error", "reason": f"unknown vault: {vault}"}, status_code=404)
+    root = _vault_abs_root(vault)
+    queued, skipped = [], []
+    # The OCR model is resolved HERE: a /manage/models override lives only in this
+    # process. Kwargs go to the task only when they differ from the worker's config
+    # defaults, so a worker not yet rebuilt for them still accepts the default case.
+    ocr_model = doc_ingest.ocr_model()
+    ocr_ctx = doc_ingest.ocr_num_ctx(ocr_model, llm_mgr.model if llm_mgr else LLM_MODEL)
+    ocr_kw = {}
+    if ocr_model != LLM_OCR_MODEL:
+        ocr_kw["model"] = ocr_model
+    if ocr_ctx != LLM_OCR_NUM_CTX:
+        ocr_kw["num_ctx"] = ocr_ctx
+    model_problem = None
+    if any(str(i).rsplit(".", 1)[-1].lower() in doc_ingest.PDF_EXT | doc_ingest.IMAGE_EXT
+           for i in items) and not doc_ingest.ingest_unavailable("pdf", ocr_model):
+        model_problem = await doc_ingest.missing_ocr_model(ocr_model)
+    for item in items:
+        try:
+            rel = WikiDoc.safe_rel(str(item))
+        except ValueError as e:
+            skipped.append({"path": item, "reason": str(e)})
+            continue
+        ext = rel.rsplit(".", 1)[-1].lower() if "." in rel else ""
+        dest = doc_ingest.dest_rel_for(rel)
+        if ext not in doc_ingest.INGEST_EXT or not os.path.isfile(os.path.join(root, rel)):
+            skipped.append({"path": rel, "reason": "not a convertible file"})
+        elif unavailable := doc_ingest.ingest_unavailable(ext, ocr_model):
+            skipped.append({"path": rel, "reason": unavailable})
+        elif model_problem and ext in doc_ingest.PDF_EXT | doc_ingest.IMAGE_EXT:
+            skipped.append({"path": rel, "reason": model_problem})
+        elif os.path.exists(os.path.join(root, dest)):
+            skipped.append({"path": rel, "reason": f"{dest} already exists"})
+        else:
+            job_id = ingest_job_id(vault, rel)
+            if task_tracker and await task_tracker.is_active(job_id):
+                skipped.append({"path": rel, "reason": "already converting"})
+                continue
+            if task_tracker:
+                await task_tracker.delete_result(job_id)
+            # Every kind may use the OCR model: office documents describe their
+            # embedded images with it too.
+            task = await ingest_document_task.kicker().with_task_id(job_id).kiq(
+                vault_id=vault, src_rel=rel, **ocr_kw)
+            if task_tracker:
+                await task_tracker.record_enqueue(task.task_id, "ingest_document_task")
+            _ingest_job_models[job_id] = ocr_model
+            queued.append({"source": rel, "dest": dest})
+
+    status = "ok" if queued else "noop"
+    return JSONResponse({"status": status, "queued": queued, "skipped": skipped})
+
+
 ##########################################
 
 
@@ -1624,15 +1743,19 @@ _WARM_DEBOUNCE_SECONDS = 60
 
 
 async def _fire_warm_task(
-    url: str = None, model: str = None, keep_alive: str = None
+    url: str = None, model: str = None, keep_alive: str = None, num_ctx: int = 0
 ):
-    """Enqueue a warm_model_task via Taskiq with debounce. Never blocks page load."""
+    """Enqueue a warm_model_task via Taskiq with debounce. Never blocks page load.
+    `model` defaults to the ACTIVE chat model (a /manage/models switch included), so
+    a page view never reloads the .env model beside the one switched to. `num_ctx`
+    is an explicit load ask for a non-chat model (the OCR model)."""
     # Warming loads a model into VRAM via the Ollama-native mount. A pure OpenAI
     # (`openai`) provider has no such concept - it loads on demand - so don't
     # enqueue a warm at all rather than schedule a task that would no-op.
     if not LLM_HAS_NATIVE_MOUNT:
         return
-    _model = model or LLM_MODEL
+    chat_model = llm_mgr.model if llm_mgr else LLM_MODEL
+    _model = model or chat_model
     now = time.time()
     if now - _last_warm_fire.get(_model, 0.0) < _WARM_DEBOUNCE_SECONDS:
         return
@@ -1643,7 +1766,7 @@ async def _fire_warm_task(
     task_id = f"warm:{_model}"
     # Apply the LLM_NUM_CTX load ASK only to the chat/agent model; embedding models
     # have their own tiny window and must not be loaded at the chat context size.
-    _num_ctx = LLM_NUM_CTX if _model == LLM_MODEL else 0
+    _num_ctx = num_ctx or (LLM_NUM_CTX if _model == chat_model else 0)
 
     # Only pass num_ctx when the ask is actually set: keeps the default (ask-off) path
     # compatible with an un-rebuilt worker whose warm_model_task predates the parameter.
@@ -1724,7 +1847,7 @@ async def lifespan(app):
     if llm_mgr:
         await llm_mgr.unload_model()
 
-    await jupyter_manager.prune_stale_kernels(-1)
+    await jupyter_manager.shutdown_own_kernels()
 
     print("Shutting down Taskiq broker...")
     if task_tracker:
@@ -2042,31 +2165,172 @@ async def manage_jupyter(request: Request):
     return HTMLResponse(response_content)
 
 
+# Ingest job id -> the OCR model it was queued with. This process only: a server
+# restart empties it, which _ingest_models_in_use covers.
+_ingest_job_models: dict[str, str] = {}
+
+
+async def _ingest_models_in_use() -> set[str]:
+    """Models a queued or running ingest job may be using. An active ingest job
+    the map does not know (queued before a restart) is assumed to use the current
+    OCR model."""
+    from src import doc_ingest
+    if not task_tracker:
+        return set()
+    in_use = set()
+    for job_id, model in list(_ingest_job_models.items()):
+        if await task_tracker.is_active(job_id):
+            in_use.add(model)
+        else:
+            del _ingest_job_models[job_id]
+    active = await task_tracker.get_in_progress() + await task_tracker.get_pending()
+    if any(t.function == "ingest_document_task" and t.task_id not in _ingest_job_models
+           for t in active):
+        in_use.add(doc_ingest.ocr_model())
+    return in_use
+
+
+async def _used_by_ingest(model: str) -> bool:
+    from src import doc_ingest
+    return any(doc_ingest.same_model(model, m) for m in await _ingest_models_in_use())
+
+
+async def _model_users(model: str, chat: str, ocr: str) -> list[str]:
+    """What still needs `model` under the given chat / OCR assignment. A switch
+    unloads the model it leaves only when this is empty: Lemonade does not guard
+    its own memory, so a model left behind is real pressure, but unloading one in
+    use costs a cold reload mid-job."""
+    from src import doc_ingest
+    roles = {"chat": chat, "ocr": ocr, "embedding": LLM_EMBED_MODEL}
+    users = [r for r, m in roles.items() if doc_ingest.same_model(model, m)]
+    if await _used_by_ingest(model):
+        users.append("a document ingest")
+    return users
+
+
+# Lemonade derives capabilities from the labels in its hand-kept model catalog, not
+# from the model (Qwen3.6 reasons but carries no `reasoning` label), so the lists
+# filtered on them can hide or mis-flag a capable model.
+_CAPS_NOTE = (
+    "\nCapabilities are as reported by the LLM server. Some servers take them from a "
+    "hand-kept catalog rather than the model itself, so a model can be missing a tag "
+    "it supports, and be flagged or left out of this list.\n"
+)
+
+
+def _cap_badges(caps: list[str]) -> str:
+    return "".join(f" `[{c}]`" for c in caps)
+
+
+def _fmt_gb(n_bytes) -> str | None:
+    try:
+        n = int(n_bytes or 0)
+    except (TypeError, ValueError):
+        return None
+    return f"{n / 1e9:.1f} GB" if n > 0 else None
+
+
+def _model_facts(m: dict) -> str:
+    """` (35B, Q4_K_XL, 23.7 GB)` from a model-list entry, skipping unknowns. The
+    size is on disk, a rough guide to the memory a load needs."""
+    facts = [f for f in (m.get("parameter_size"), m.get("quantization_level"))
+             if f and f != "Unk"]
+    if size := _fmt_gb(m.get("size")):
+        facts.append(size)
+    return f" `({', '.join(facts)})`" if facts else ""
+
+
 async def manage_models(request: Request):
     # /manage/models
+    from src import doc_ingest
+
     qp = request.query_params
     action = qp.get("action")
 
+    def back(notice: str | None = None):
+        return RedirectResponse(
+            "/manage/models" + (f"?notice={quote(notice)}" if notice else ""))
+
     if action == "warm":
         await _fire_warm_task(model=llm_mgr.model)
-        return RedirectResponse("/manage/models")
+        return back()
     if action == "unload":
+        if await _used_by_ingest(llm_mgr.model):
+            return back(f"`{llm_mgr.model}` is in use by a document ingest; "
+                        "unload it after the ingest finishes.")
         await llm_mgr.unload_model()
-        return RedirectResponse("/manage/models")
+        return back()
     if action == "warm_embed":
         await _fire_warm_task(model=LLM_EMBED_MODEL, keep_alive=LLM_EMBED_KEEP_ALIVE)
-        return RedirectResponse("/manage/models")
+        return back()
     if action == "unload_embed":
         await llm_mgr.unload_any_model(LLM_EMBED_MODEL)
-        return RedirectResponse("/manage/models")
+        return back()
     if action == "set_model":
         new_model = qp.get("model", "").strip()
         if new_model:
-            await llm_mgr.set_model(new_model)
-        return RedirectResponse("/manage/models")
+            old = llm_mgr.model
+            users = [] if doc_ingest.same_model(old, new_model) else \
+                await _model_users(old, chat=new_model, ocr=doc_ingest.ocr_model())
+            # Unload-then-warm order lives in set_model: the old model must leave
+            # memory before the new one loads.
+            await llm_mgr.set_model(new_model, unload_old=not users)
+            if users:
+                return back(f"Kept `{old}` loaded: still used by {', '.join(users)}.")
+        return back()
+    if action in ("set_ocr_model", "reset_ocr_model"):
+        old = doc_ingest.ocr_model()
+        doc_ingest.set_ocr_model(qp.get("model") if action == "set_ocr_model" else None)
+        new = doc_ingest.ocr_model()
+        # The new model is not warmed: the ingest loads it at its window on first
+        # use, and browsing the list must not stack models in memory.
+        if old and not doc_ingest.same_model(old, new):
+            users = await _model_users(old, chat=llm_mgr.model, ocr=new)
+            if users:
+                return back(f"Kept `{old}` loaded: still used by {', '.join(users)}.")
+            if (await llm_mgr.loaded_state(old))[0]:
+                await llm_mgr.unload_any_model(old)
+        return back()
+    if action == "warm_ocr":
+        ocr = doc_ingest.ocr_model()
+        if ocr and not doc_ingest.same_model(ocr, llm_mgr.model):
+            ask = doc_ingest.ocr_num_ctx(ocr, llm_mgr.model)
+            loaded, ctx = await llm_mgr.loaded_state(ocr)
+            if loaded and (ctx is None or ctx >= ask):
+                return back(f"`{ocr}` is already loaded.")
+            await _fire_warm_task(model=ocr, num_ctx=ask)
+        return back()
+    if action == "unload_ocr":
+        ocr = doc_ingest.ocr_model()
+        if ocr:
+            users = await _model_users(ocr, chat=llm_mgr.model, ocr="")
+            if users:
+                return back(f"Kept `{ocr}` loaded: still used by {', '.join(users)}.")
+            await llm_mgr.unload_any_model(ocr)
+        return back()
+    if action == "unload_loaded":
+        # Any resident model, typically one a benchmark or another client left behind.
+        name = qp.get("model", "").strip()
+        if name:
+            users = await _model_users(name, chat=llm_mgr.model, ocr=doc_ingest.ocr_model())
+            if users:
+                return back(f"Kept `{name}` loaded: still used by {', '.join(users)}.")
+            await llm_mgr.unload_any_model(name)
+        return back()
 
     status = await llm_mgr.get_status()
     available = await llm_mgr.list_available_models_detailed()
+    # A server that reports no capabilities for ANY model (the openai provider) has
+    # no metadata; one that reports none for a single model (image/audio generators)
+    # is saying it cannot chat.
+    caps_known = any(m.get("capabilities") for m in available)
+
+    def caps_of(name: str) -> list[str] | None:
+        entry = next((m for m in available if doc_ingest.same_model(m["name"], name)), None)
+        return entry.get("capabilities", []) if entry else None
+
+    chat_model = llm_mgr.model
+    ocr_model = doc_ingest.ocr_model()
 
     # --- Chat model section ---
     # `reachable` is only reported by backends that can distinguish "server down" from
@@ -2081,6 +2345,8 @@ async def manage_models(request: Request):
     )
 
     raw_markdown = ""
+    if notice := qp.get("notice"):
+        raw_markdown += f"> ⚠️ {escape(notice)}\n\n"
     if unreachable:
         raw_markdown += (
             f"> ⚠️ **Could not reach the LLM server at `{status['url']}`.** "
@@ -2097,6 +2363,9 @@ async def manage_models(request: Request):
 | Idle | {idle_str} |
 """
 
+    chat_caps = caps_of(chat_model) if caps_known else None
+    if chat_caps is not None:
+        raw_markdown += f"| Capabilities |{_cap_badges(chat_caps) or ' none reported'} |\n"
     if status.get("context_length"):
         raw_markdown += f"| Context window | {status['context_length']:,} tokens |\n"
     if status.get("size"):
@@ -2107,14 +2376,17 @@ async def manage_models(request: Request):
         raw_markdown += f"| VRAM | {vram_mb:.0f} MB |\n"
     if status.get("expires_at"):
         raw_markdown += f"| Expires | {status['expires_at']} |\n"
-    # Lemonade path: per-model VRAM is not truthful on unified memory, so the backend
-    # reports device + HOST-level figures from /v1/system-stats instead.
+    # Lemonade path: per-model VRAM is not truthful on unified memory; host figures
+    # are in the Loaded on Server section.
     if status.get("device"):
         raw_markdown += f"| Device | `{status['device']}` |\n"
-    if status.get("vram_gb") is not None:
-        raw_markdown += f"| GPU memory (host) | {status['vram_gb']:.1f} GB |\n"
-    if status.get("memory_gb") is not None:
-        raw_markdown += f"| System memory (host) | {status['memory_gb']:.1f} GB |\n"
+
+    if chat_caps is not None and "tools" not in chat_caps:
+        raw_markdown += (
+            f"\n> ⚠️ `{chat_model}` does not report the `tools` capability. Wiki chat, "
+            "the tools in document chat, and agents need tool calling and will not "
+            "work with this model.\n"
+        )
 
     raw_markdown += "\n[Warm Model](/manage/models?action=warm) | [Unload Model](/manage/models?action=unload)\n"
 
@@ -2146,24 +2418,154 @@ async def manage_models(request: Request):
 
     raw_markdown += "\n[Warm Embedding Model](/manage/models?action=warm_embed) | [Unload Embedding Model](/manage/models?action=unload_embed)\n"
 
+    # --- OCR model section ---
+    raw_markdown += "\n## OCR Model\n\n"
+    if not ocr_model:
+        raw_markdown += (
+            "Converting PDFs and images to pages is off: set `LLM_OCR_MODEL` in `.env`, "
+            "or pick a vision model under Switch OCR Model below.\n"
+        )
+    else:
+        shared = doc_ingest.same_model(ocr_model, chat_model)
+        ocr_loaded, ocr_ctx = await llm_mgr.loaded_state(ocr_model)
+        ocr_status = (
+            "⚠️ Server unreachable" if unreachable
+            else "Loaded" if ocr_loaded else "Not loaded"
+        )
+        model_cell = f"`{ocr_model}`"
+        if doc_ingest.ocr_overridden():
+            default = f"`{LLM_OCR_MODEL}`" if LLM_OCR_MODEL else "unset"
+            model_cell += (f" (temporary; `.env` default {default}, "
+                           "[reset](/manage/models?action=reset_ocr_model))")
+        ask = doc_ingest.ocr_num_ctx(ocr_model, chat_model)
+        paper_think = "on" if LLM_OCR_PAPER_THINK else "off"
+        raw_markdown += f"""| Property | Value |
+|----------|-------|
+| Model | {model_cell} |
+| Status | **{ocr_status}** |
+"""
+        if ocr_loaded and ocr_ctx:
+            raw_markdown += f"| Loaded window | {ocr_ctx:,} tokens |\n"
+        ocr_caps = caps_of(ocr_model) if caps_known else None
+        if ocr_caps is not None:
+            raw_markdown += f"| Capabilities |{_cap_badges(ocr_caps) or ' none reported'} |\n"
+        if shared:
+            raw_markdown += "| Shared with chat | Yes: document ingest never unloads it |\n"
+        raw_markdown += f"""| Load window | {ask:,} tokens |
+| Page answer limit | {LLM_OCR_MAX_TOKENS:,} tokens, {LLM_OCR_RETRIES} retries on an empty page |
+| Reasoning | image-only pages (handwriting, scans): on; pages with a text layer: {paper_think} (`LLM_OCR_PAPER_THINK`) |
+| Render size | {OCR_RENDER_PX} px, longest side |
+| arXiv PDFs | {"converted from the LaTeX source when available" if INGEST_ARXIV_FETCH else "OCR (source fetch off)"} |
+"""
+        if caps_known and ocr_caps is None:
+            raw_markdown += f"\n> ⚠️ `{ocr_model}` is not on the LLM server.\n"
+        elif ocr_caps is not None and "vision" not in ocr_caps:
+            raw_markdown += (
+                f"\n> ⚠️ `{ocr_model}` does not report the `vision` capability; "
+                "page transcription needs a model that reads images.\n"
+            )
+        if shared:
+            raw_markdown += ("\nThis model is also the chat model; warm or unload it "
+                             "in the Chat Model section.\n")
+        else:
+            raw_markdown += "\n[Warm OCR Model](/manage/models?action=warm_ocr) | [Unload OCR Model](/manage/models?action=unload_ocr)\n"
+
+    # --- Loaded on server section ---
+    # The whole server, not only Tzara's models: anything else resident (a benchmark
+    # run, another client) competes for the same memory.
+    loaded_models = await llm_mgr.list_loaded()
+    host_mem = await llm_mgr.host_memory()
+    raw_markdown += "\n## Loaded on Server\n\n"
+    if host_mem:
+        parts = []
+        if host_mem.get("vram_gb") is not None:
+            parts.append(f"GPU {host_mem['vram_gb']:.1f} GB")
+        if host_mem.get("memory_gb") is not None:
+            parts.append(f"system {host_mem['memory_gb']:.1f} GB")
+        raw_markdown += f"Host memory in use: {', '.join(parts)}.\n\n"
+    if loaded_models is None:
+        raw_markdown += "The LLM server does not report which models are loaded.\n"
+    elif not loaded_models:
+        raw_markdown += "No models are loaded.\n"
+    else:
+        roles = {"chat": chat_model, "OCR": ocr_model, "embedding": LLM_EMBED_MODEL}
+        show_mem = any(lm.get("size") for lm in loaded_models)
+        raw_markdown += ("| Model | Used by | Window | Device | Size on disk |"
+                         + (" Memory | VRAM |" if show_mem else "") + " Action |\n")
+        raw_markdown += "|---|---|---|---|---|" + ("---|---|" if show_mem else "") + "---|\n"
+        for lm in loaded_models:
+            name = lm["name"]
+            used_by = [r for r, rm in roles.items() if doc_ingest.same_model(name, rm)]
+            entry = next((m for m in available if doc_ingest.same_model(m["name"], name)), {})
+            cells = [
+                f"`{name}`",
+                ", ".join(used_by) or "not Tzara",
+                f"{lm['ctx']:,}" if lm.get("ctx") else "",
+                f"`{lm['device']}`" if lm.get("device") else "",
+                _fmt_gb(entry.get("size")) or "",
+            ]
+            if show_mem:
+                cells += [_fmt_gb(lm.get("size")) or "", _fmt_gb(lm.get("size_vram")) or ""]
+            # Tzara's own models unload from their sections, which know what uses them.
+            cells.append("" if used_by else
+                         f"[Unload](/manage/models?action=unload_loaded&model={quote(name)})")
+            raw_markdown += "| " + " | ".join(cells) + " |\n"
+
     # --- Switch chat model section ---
     raw_markdown += "\n## Switch Chat Model\n\n"
     if available:
-        for m in available:
+        if not caps_known:
+            raw_markdown += "The LLM server reports no model capabilities, so every model is listed.\n\n"
+        chat_choices = [m for m in available
+                        if not caps_known or "completion" in m.get("capabilities", [])]
+        for m in chat_choices:
             m_name = m["name"]
-            m_psize = m["parameter_size"]
-            m_qlevel = m["quantization_level"]
-            is_embedding = m.get("is_embedding", False)
+            facts = _model_facts(m)
             caps = m.get("capabilities", [])
-            badges = "".join(f" `[{c}]`" for c in caps) if caps else ""
-            if m_name == llm_mgr.model:
-                raw_markdown += f"- **`{m_name}`** (active) `({m_psize}, {m_qlevel})`{badges}\n"
-            elif is_embedding:
-                raw_markdown += f"- `{m_name}` `({m_psize}, {m_qlevel})`{badges}\n"
+            badges = _cap_badges(caps)
+            if caps_known and "tools" not in caps:
+                badges += " ⚠️ no tools"
+            if doc_ingest.same_model(m_name, ocr_model):
+                badges += " (OCR model)"
+            if doc_ingest.same_model(m_name, chat_model):
+                raw_markdown += f"- **`{m_name}`** (active){facts}{badges}\n"
+            elif m.get("is_embedding", False):
+                raw_markdown += f"- `{m_name}`{facts}{badges}\n"
             else:
-                raw_markdown += f"- [`{m_name}`](/manage/models?action=set_model&model={m_name}) `({m_psize}, {m_qlevel})`{badges}\n"
+                raw_markdown += f"- [`{m_name}`](/manage/models?action=set_model&model={quote(m_name)}){facts}{badges}\n"
+        if not chat_choices:
+            raw_markdown += "No model on the LLM server reports the `completion` capability.\n"
+        raw_markdown += (
+            "\nWithout `tools`, a model can still answer document chat, but not wiki chat, "
+            "document-chat tools or agents. A switch lasts until the server restarts, and "
+            "background agents always use `LLM_MODEL`.\n"
+        )
+        if caps_known:
+            raw_markdown += _CAPS_NOTE
     else:
         raw_markdown += "Could not retrieve model list from the LLM server.\n"
+
+    # --- Switch OCR model section ---
+    if available and caps_known:
+        raw_markdown += "\n## Switch OCR Model\n\n"
+        ocr_choices = [m for m in available if "vision" in m.get("capabilities", [])]
+        for m in ocr_choices:
+            m_name = m["name"]
+            badges = _cap_badges(m.get("capabilities", []))
+            if doc_ingest.same_model(m_name, chat_model):
+                badges += " (chat model)"
+            if doc_ingest.same_model(m_name, ocr_model):
+                raw_markdown += f"- **`{m_name}`** (active){_model_facts(m)}{badges}\n"
+            else:
+                raw_markdown += f"- [`{m_name}`](/manage/models?action=set_ocr_model&model={quote(m_name)}){_model_facts(m)}{badges}\n"
+        if not ocr_choices:
+            raw_markdown += "No model on the LLM server reports the `vision` capability.\n"
+        raw_markdown += (
+            "\nApplies to conversions queued from now on; a running conversion keeps its "
+            "model. Each page records the model in its `ConvertedWith` field. A switch lasts "
+            "until the server restarts.\n"
+        )
+        raw_markdown += _CAPS_NOTE
 
     raw_markdown += """
 ## Download Model
@@ -2840,7 +3242,11 @@ async def manage_tasks(request: Request):
         raw_markdown += "| Job ID | Function | Status |\n"
         raw_markdown += "|--------|----------|--------|\n"
         for t in in_progress_tasks:
-            raw_markdown += f"| `{t.task_id}` | `{t.function}` | running |\n"
+            # A job that reports progress (document ingest: "page 44/100") says
+            # how far along it is; the rest can only say they are running.
+            prog = await task_tracker.get_progress(t.task_id)
+            status = f"running - {_md_esc(str(prog['step']))}" if prog and prog.get("step") else "running"
+            raw_markdown += f"| `{t.task_id}` | `{t.function}` | {status} |\n"
     else:
         raw_markdown += "*No jobs currently running.*\n"
 
@@ -3806,6 +4212,9 @@ async def markdown_convert(request: Request):
     format_code = True if format_code.lower() == "true" else False
 
     document_name = form.get("document_name")
+    # The side pane's preview asks for its blocks tagged with their source lines.
+    if str(form.get("source_lines", "")).lower() == "true":
+        raw_markdown = mark_source_lines(raw_markdown)
 
     if document_name:
         # document_name is the vault-explicit display path ("wiki/{vault}/path"), so
@@ -4319,9 +4728,12 @@ async def search_document(request: Request):
                 if isinstance(header, list):
                     header = " > ".join(str(h) for h in header)
                 snippet = make_snippet(r.get("content", "") or "", query)
+                page = r.get("page_start")
                 results.append({
                     "title": r.get("doc_title", "") or Path(doc_id).stem,
                     "url_path": url_path,
+                    "anchor": source_page_anchor(page) if page is not None else "",
+                    "page_label": source_page_label(page, r.get("page_end")),
                     "header_path": header,
                     "snippet": snippet,
                     "source": r.get("source", "semantic"),
@@ -4913,6 +5325,7 @@ routes = [
     Route("/api/batch-move", endpoint=batch_move_endpoint, methods=["POST"]),
     Route("/api/batch-copy", endpoint=batch_copy_endpoint, methods=["POST"]),
     Route("/api/batch-delete", endpoint=batch_delete_endpoint, methods=["POST"]),
+    Route("/api/ingest", endpoint=ingest_endpoint, methods=["POST"]),
     Route("/api/files", endpoint=list_files_endpoint, methods=["GET"]),
     Route("/api/images", endpoint=list_images_endpoint, methods=["GET"]),
     Route("/api/link-targets", endpoint=link_targets_endpoint, methods=["GET"]),
@@ -4950,6 +5363,7 @@ routes = [
     Route("/edit/{vault}/{path:path}", endpoint=edit_document, methods=["GET", "POST"]),
     Route("/raw/{vault}/{path:path}", endpoint=view_raw_document, methods=["GET"]),
     Route("/history/{vault}/{path:path}", endpoint=history_document, methods=["GET", "POST"]),
+    Route("/api/revisions/{vault}/{path:path}", endpoint=api_revisions, methods=["GET"]),
     Route("/wiki/{vault}/{path:path}", endpoint=view_document, methods=["GET"]),
     # Bare (un-vaulted) convenience fallback: 302 to the default (or named) vault.
     Route("/wiki/{path:path}", endpoint=wiki_bare_redirect, methods=["GET"]),

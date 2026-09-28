@@ -77,6 +77,15 @@ if (-not $externalInference -and $llmUrl -and ($llmUrl -notmatch '^https?://olla
     exit 1
 }
 
+# tzara-jupyter builds FROM tzara-base, which exists only locally: without this
+# step `up --build` tries to pull it from Docker Hub and fails.
+Write-Host "Building the shared tzara-base image (first run: several minutes)..."
+docker compose --profile build build tzarabase
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Building tzara-base failed - see the output above."
+    exit 1
+}
+
 Write-Host "Building and starting Tzara (docker compose up --build -d)..."
 docker compose up --build -d
 

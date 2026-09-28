@@ -241,6 +241,35 @@ LLM_MAX_CONCURRENCY = int(_llm_env("LLM_MAX_CONCURRENCY", "OLLAMA_MAX_CONCURRENC
 
 
 #
+# Document ingest (PDF / image -> markdown page, see app/src/doc_ingest.py)
+#
+# Vision model that transcribes page images. Empty disables ingest. Served by the
+# same LLM server as LLM_MODEL (same name space, same provider). Benchmarked pick:
+# Qwen3.6-35B-A3B-MTP (handwriting CER 0.033, 0 failed pages of 28 on papers).
+LLM_OCR_MODEL = os.environ.get("LLM_OCR_MODEL", "").strip()
+# Load ASK for the OCR model. Must be explicit: an unloaded model auto-loads at the
+# server default (4096 on Lemonade), which one 2560px page nearly fills.
+LLM_OCR_NUM_CTX = int(os.environ.get("LLM_OCR_NUM_CTX", "16384"))
+# Per-page answer ceiling. Reasoning models blank ~1 page in 5 at temperature 0 by
+# spending the budget thinking; the fix is LLM_OCR_RETRIES, not a larger ceiling.
+LLM_OCR_MAX_TOKENS = int(os.environ.get("LLM_OCR_MAX_TOKENS", "8192"))
+LLM_OCR_RETRIES = int(os.environ.get("LLM_OCR_RETRIES", "2"))
+# Reasoning for text-layer PDF pages (PROMPT_PAPER). Off measured equal on words and
+# numbers at 1.6-1.9x the speed; image-only pages (handwriting) always reason, where
+# turning it off cost real word errors.
+LLM_OCR_PAPER_THINK = os.environ.get("LLM_OCR_PAPER_THINK", "false").strip().lower() in ("1", "true", "yes", "on")
+# Longest side of a rendered page, in pixels (not dpi: e-ink PDFs declare panel
+# pixels as points). Handwritten math improves up to native 2560, then plateaus.
+OCR_RENDER_PX = int(os.environ.get("OCR_RENDER_PX", "2560"))
+# For a PDF identified as an arXiv paper (file name or the page-1 "arXiv:" stamp),
+# fetch the author's LaTeX source from arxiv.org and convert that instead of
+# OCRing the pages. The ONLY network access in ingest; set false to keep ingest
+# fully local. No source available, or a failed conversion, falls back to OCR.
+INGEST_ARXIV_FETCH = os.environ.get(
+    "INGEST_ARXIV_FETCH", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+#
 # PostgreSQL settings
 #
 # The DB is reachable ONLY on the internal tzara-net bridge; its container port is
@@ -284,12 +313,12 @@ TASKIQ_RETRY = 3
 #
 # Automatically generate tags for documents via Ollama after each save
 #
-AUTO_GENERATE_TAGS = True
-AUTO_GENERATE_SUMMARY = True
+AUTO_GENERATE_TAGS = os.environ.get("AUTO_GENERATE_TAGS", True)
+AUTO_GENERATE_SUMMARY = os.environ.get("AUTO_GENERATE_SUMMARY", True)
 #
 # If no Index directive in frontmatter, default indexing to this value
 #
-INDEX_DOCUMENT_FRONTMATTER_DEFAULT = True
+INDEX_DOCUMENT_FRONTMATTER_DEFAULT =  os.environ.get("INDEX_DOCUMENT_FRONTMATTER_DEFAULT", True)
 
 _excluded_raw = os.environ.get("EXCLUDED_FOLDERS", ".obsidian,.git,.trash,__pycache__")
 EXCLUDED_FOLDERS = set(f.strip() for f in _excluded_raw.split(",") if f.strip())
@@ -332,7 +361,18 @@ EMBED_INCLUDE_MAX_DEPTH = int(os.environ.get("EMBED_INCLUDE_MAX_DEPTH", "3"))
 CHARS_PER_TOKEN = 3.5
 MIN_MESSAGES = 4            # absolute floor for conversation history after compaction
 
+
+def response_reserve_tokens(context_length: int) -> int:
+    """Tokens held back from history budgets for the model's reply (~1/8, floor 512)."""
+    return max(512, context_length // 8)
+
 _embed_logger = logging.getLogger("embedding")
+
+
+def embed_input_max_chars() -> int:
+    """Char budget for one embedding input: LLM_EMBED_MAX_TOKENS with a 0.8 margin
+    so token-dense inputs (code, tables) stay under the server's ceiling."""
+    return int(LLM_EMBED_MAX_TOKENS * CHARS_PER_TOKEN * 0.8)
 
 
 def truncate_for_embedding(text: str) -> str:
@@ -354,7 +394,7 @@ def truncate_for_embedding(text: str) -> str:
     being silently dropped from the embedding -- a retrieval-quality signal worth
     surfacing rather than hiding.
     """
-    max_chars = int(LLM_EMBED_MAX_TOKENS * CHARS_PER_TOKEN * 0.8)
+    max_chars = embed_input_max_chars()
     if len(text) <= max_chars:
         return text
     _embed_logger.warning(
@@ -364,6 +404,13 @@ def truncate_for_embedding(text: str) -> str:
         len(text), max_chars, LLM_EMBED_MAX_TOKENS,
     )
     return text[:max_chars]
+
+
+# Chunker bound, derived from the embedder's limit rather than fixed: chunks are
+# embedded with a breadcrumb prefix (chunker `context_content`), so leave room for
+# it. 2000 stays the retrieval-quality ceiling when the embedder allows more.
+_EMBED_PREFIX_ALLOWANCE = 300
+EMBED_CHUNK_MAX_CHARS = max(200, min(2000, embed_input_max_chars() - _EMBED_PREFIX_ALLOWANCE))
 
 #
 # Chat debug instrumentation. When enabled, the chat agent logs the running
@@ -484,8 +531,9 @@ def is_versioned_file(path: str) -> bool:
 ATTACHMENT_FILE_TYPES = [
     # images / figures
     "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp",
-    # documents
-    "pdf",
+    # documents (office formats are served as downloads and converted to pages
+    # by src/doc_ingest.py; html is excluded as active content)
+    "pdf", "docx", "pptx", "odt", "epub", "rtf",
     # tabular / data-science
     "csv", "tsv", "txt", "json", "xlsx", "xls", "parquet",
 ]

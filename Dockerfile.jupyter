@@ -1,3 +1,26 @@
-FROM jupyter/base-notebook:latest
-RUN pip install --no-cache-dir mpld3==0.5.12 ipympl plotly numpy pandas matplotlib ipywidgets anywidget scikit-learn seaborn statsmodels yfinance mplfinance tabulate arch 'lightgbm[scikit-learn,pandas,plotting,polars,arrow]' xgboost-cpu sympy
-RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Jupyter for BOTH jupyterserver and jupyterserver-agent.
+#
+# Built on tzara-base, so torch and docling come from the shared layer rather
+# than being installed twice. Build the base first:
+#
+#   docker build -t tzara-base:latest -f Dockerfile.base .
+#
+# NOTE ON USERS: jupyter/base-notebook supplied a `jovyan` user (uid 1000) and a
+# start.sh that dropped to it. This image does not. That drop is why a page
+# kernel could not write into the vault - the mount is root-owned - while the
+# agent kernel, which bypassed start.sh, could. Running as root here makes the
+# two consistent. Change the user deliberately if that separation is wanted,
+# and give the vault a matching group.
+FROM tzara-base:latest
+
+RUN pip install --no-cache-dir \
+        jupyter-server \
+        jupyterlab \
+        ipykernel
+
+RUN pip install --no-cache-dir \
+        mpld3==0.5.12 ipympl plotly numpy pandas matplotlib ipywidgets anywidget \
+        scikit-learn seaborn statsmodels yfinance mplfinance tabulate arch \
+        'lightgbm[scikit-learn,pandas,plotting,polars,arrow]' xgboost-cpu sympy 
+
+WORKDIR /app

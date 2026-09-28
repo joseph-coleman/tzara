@@ -67,6 +67,7 @@ EDITORS_SUBDIR = "editors"
 # never to the vault, and their write is brokered to the worker like every other
 # owned-area write.
 EDITOR_CAPABILITIES = {"search_wiki", "find_related", "read_document", "get_outline",
+                       "read_section",
                        "remember", "forget", "recall"}
 # The subset whose WRITES must be brokered rather than run in-process. `recall`
 # is deliberately absent: it only reads, so it needs no git and no worker. Do not

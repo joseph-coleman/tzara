@@ -57,6 +57,14 @@ EMBED_RE = r"!\[\[([^\]]+)\]\]"
 # (transclusion, canvas, attachment preview) claim. Compile with re.MULTILINE.
 STANDALONE_EMBED_RE = r"^[ \t]*!\[\[([^\]\n]+?)\]\][ \t]*$"
 
+# A markdown image ALONE on its line: `![alt](target)`, optionally followed by a
+# pandoc attribute block `{width=...}`. The unit a figure chunk is built from.
+# Named groups: `alt`, `target` (without a <...> wrap).
+STANDALONE_IMAGE_RE = (
+    r"^[ \t]*!\[(?P<alt>[^\]\n]*)\]\(<?(?P<target>[^)>\s]+)>?(?:[ \t]+\"[^\"\n]*\")?\)"
+    r"(?:\{[^}\n]*\})?[ \t]*$"
+)
+
 # Standard markdown link target: [label](target) and image ![alt](target). Captures
 # the target up to whitespace or the closing paren, tolerating an optional <...> wrap.
 MD_LINK_TARGET_RE = r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?[^)]*\)"
@@ -131,7 +139,10 @@ CODE_ALT_GROUPS = re.compile(CODE_SPAN_RE).groups + 1
 # preprocessor compiles these (UnifiedMathPreprocessor) and link extraction strips
 # them, so the page and the graph agree on where a formula starts and ends.
 MATH_BLOCK_DOLLAR_RE = r"^\$\$\s*\n(?P<tex>.*?)\n\s*\$\$"
-MATH_BLOCK_BRACKET_RE = r"^\s*\\\[\s*\n(?P<tex>.*?)\n\s*\\\]\s*$"
+# Padding outside the delimiters is [ \t], not \s: under MULTILINE a \s* beside
+# ^ or $ crosses newlines, swallowing the blank lines around the block and
+# merging it with the paragraphs on either side.
+MATH_BLOCK_BRACKET_RE = r"^[ \t]*\\\[\s*\n(?P<tex>.*?)\n\s*\\\][ \t]*$"
 MATH_INLINE_DOUBLEDOLLAR_RE = (
     r"(?<!\\)(?<!\$)\$\$(?!\$)(?P<tex>.+?)(?<!\\)(?<!\$)\$\$(?!\$)"
 )
@@ -196,6 +207,37 @@ def strip_comments(text: str) -> str:
     """
     out = INLINE_COMMENT_RE.sub("", text)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+# --------------------------------------------------------------------------
+# Source page markers
+# --------------------------------------------------------------------------
+
+# Document ingest writes one before each page's transcript, so a page converted
+# from `Source:` (frontmatter) knows which source page every stretch of text came
+# from. An HTML comment, so it stays invisible in any other markdown viewer; the
+# renderer turns it into an expandable view of that source page. Group 1: the
+# 1-based page number. Compile with re.MULTILINE.
+SOURCE_PAGE_MARKER_RE = r"^[ \t]*<!--[ \t]*page[ \t]+(\d+)[ \t]*-->[ \t]*$"
+
+
+def source_page_marker(page: int) -> str:
+    return f"<!-- page {page} -->"
+
+
+def source_page_anchor(page: int) -> str:
+    """Element id the renderer gives page N's marker, so `/wiki/.../doc#page-7`
+    lands on that page. Survives normalize_anchor, so `[[doc#page-7]]` works too."""
+    return f"page-{page}"
+
+
+def source_page_label(start: int | None, end: int | None = None) -> str:
+    """Citation label for a page range: "p. 7", "pp. 6-7", or "" with no page."""
+    if start is None:
+        return ""
+    if end is None or end == start:
+        return f"p. {start}"
+    return f"pp. {start}–{end}"
 
 
 # --------------------------------------------------------------------------

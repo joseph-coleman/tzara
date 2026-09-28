@@ -173,6 +173,7 @@ A comma-separated list of internal tools to grant. Editors may grant the tools b
 | `find_related` | Pages related to a given page via links, tags, embeddings. |
 | `read_document` | Read another page's markdown. For the page being edited it returns what's on screen, unsaved changes included. |
 | `get_outline` | A page's heading outline - for the page being edited, the outline of its unsaved text. |
+| `read_section` | One section's body - for the page being edited, from its unsaved text. |
 | `remember` | Append items to one of the tool's own append-only ledgers. |
 | `forget` | Delete a ledger that has served its purpose. |
 | `recall` | Read one ledger's rows, or list the ledgers held. Granted automatically wherever ledgers are kept. |
@@ -184,7 +185,7 @@ capabilities: search_wiki, remember
 `remember` and `forget` are not an exception to the read-only rule: they write **only** to the tool's own ledger under `_dada/editors/{slug}/`, never to your vault. `recall` only reads them, and needs no grant. See **Cross-invocation memory** below.
 
 > [!Info] Why only readers?
-> An editor's job is to transform the text in front of you, not rewrite your vault, so apart from its own ledgers every tool it can be given only reads. `read_document` and `get_outline` read other pages from disk; for the page you are editing they return the live text instead, because that - not the last saved copy - is what the tool is working on.
+> An editor's job is to transform the text in front of you, not rewrite your vault, so apart from its own ledgers every tool it can be given only reads. `read_document`, `get_outline` and `read_section` read other pages from disk; for the page you are editing they return the live text instead, because that - not the last saved copy - is what the tool is working on.
 
 Unlike an agent, an editor tool **need not grant any tool at all** - a pure-prompt editor (no `capabilities`, no Python) is a perfectly valid saved prompt.
 

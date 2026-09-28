@@ -328,9 +328,12 @@
     }
 
 
-    pre.mermaid {
+    /* Flip the light-themed diagram once mermaid has drawn it (it marks the
+       block data-processed). Its source, before or without mermaid, keeps the
+       page's own colors: inverted it was dark text on the dark page. */
+    pre.mermaid[data-processed] {
     filter: invert(1) hue-rotate(180deg);
-    } 
+    }
 
 }
 
@@ -2136,7 +2139,7 @@ details.callout[open]  .callout-title-text::after {
     overflow-y: auto;
     margin: var(--space-sm) 0;
     padding: var(--space-sm);
-    background: color-mix(in oklab, var(--fg-color) 6%, var(--bg-color));
+    /* background: color-mix(in oklab, var(--fg-color) 6%, var(--bg-color)); */
     border-radius: var(--radius-sm);
     font-size: var(--text-smd);
 }
@@ -2156,8 +2159,8 @@ pre.chat-code-proposal {
     line-height: 1.45;
     white-space: pre;
     overflow-x: auto;
-    background: color-mix(in oklab, var(--fg-color) 8%, var(--bg-color));
-    border: 1px solid color-mix(in oklab, var(--fg-color) 12%, var(--bg-color));
+    /* background: color-mix(in oklab, var(--fg-color) 8%, var(--bg-color)); */
+    /* border: 1px solid color-mix(in oklab, var(--fg-color) 12%, var(--bg-color)); */
     border-radius: var(--radius-sm);
     padding: var(--space-sm) var(--space-md);
 }
@@ -2258,6 +2261,67 @@ pre.chat-code-proposal {
     opacity: 0.7;
     font-size: 100%;
     font-weight: bold;
+}
+
+/* Trace rows: the summary carries the marker, rotated when open. */
+.chat-activity-trace::before { content: none; }
+
+.chat-activity-log:has(.chat-activity-trace[open]) {
+    max-height: 60vh;
+}
+
+.chat-activity-trace > summary {
+    cursor: pointer;
+    list-style: none;
+}
+
+.chat-activity-trace > summary::-webkit-details-marker { display: none; }
+
+.chat-activity-trace > summary::before {
+    content: '\25B8 ';
+    display: inline-block;
+    opacity: 0.7;
+    font-weight: bold;
+}
+
+.chat-activity-trace[open] > summary::before {
+    content: '\25BE ';
+}
+
+.chat-trace-meta {
+    /* opacity: 0.8; */
+    font-variant-numeric: tabular-nums;
+}
+
+/* Per-LLM-call token accounting rows; secondary to the tool rows. */
+.chat-trace-usage {
+    /* opacity: 0.75; */
+    font-variant-numeric: tabular-nums;
+}
+
+.chat-trace-truncated {
+    margin-left: var(--space-sm);
+    padding: 0 var(--space-xs);
+    border-radius: var(--radius-sm);
+    background: var(--base-300-darker);
+    color: var(--bg-color);
+    font-size: var(--text-xs);
+}
+
+.chat-trace-label {
+    margin-top: var(--space-sm);
+    font-weight: bold;
+}
+
+.chat-trace-body {
+    max-height: 20em;
+    overflow: auto;
+    margin: var(--space-xs) 0;
+    padding: var(--space-xs) var(--space-sm);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: var(--text-sm);
+    color: var(--fg-color);
 }
 
 /* ---- Chat: fullpage layout (global chat) ---- */
@@ -3153,7 +3217,7 @@ dialog.palette::backdrop {
     margin: 0;
     padding: var(--space-sm) var(--space-md);
     overflow-x: auto;
-    background: var(--lightest);
+    /* background: var(--lightest); */
     border: 1px solid var(--darker);
     border-radius: var(--radius-sm);
     font-size: var(--text-smd);
@@ -3267,6 +3331,50 @@ dialog.palette::backdrop {
 
 /* PDF preview: full-width iframe inside the card. */
 .pdf-embed-frame { display: block; width: 100%; border: 0; background: var(--lightest); }
+
+/* ---- Source page markers (<!-- page N --> on ingested pages) ----
+   A faint "p. N" rule at each source page boundary; opening it shows that page
+   of the source document inline, one letter page tall at column width. */
+.source-page { margin: var(--space-md) 0; }
+.source-page > summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xl);
+    list-style: none;
+    cursor: pointer;
+    user-select: none;
+    color: var(--darker);
+    font-size: var(--text-xs);
+    /* background-color: var(--table-row-alt-bg); */
+}
+.source-page > summary::-webkit-details-marker { display: none; }
+.source-page > summary::before,
+.source-page > summary::after {
+    content: "";
+    flex: 1;
+    border-top: 1px dashed var(--darkest);
+}
+.source-page > summary:hover,
+.source-page[open] > summary { color: var(--darkest); background-color: var(--table-header-bg) }
+.source-page-label::after { content: " \25B8"; }
+.source-page[open] .source-page-label::after { content: " \25BE"; }
+.source-page-frame {
+    display: block;
+    width: 100%;
+    aspect-ratio: 8.5 / 11;
+    max-height: 90vh;
+    margin-top: var(--space-sm);
+    border: 1px solid var(--darker);
+    border-radius: var(--radius-md);
+    background: var(--lightest);
+}
+.source-page-image {
+    display: block;
+    max-width: 100%;
+    margin: var(--space-sm) auto 0;
+    border: 1px solid var(--darker);
+    border-radius: var(--radius-md);
+}
 
 /* ---- Markdown include embeds (![[Page]] / ![[Page#Heading]] / ![[Page#^blk]]) ----
    Transclusion: the referenced page is rendered independently and framed here,

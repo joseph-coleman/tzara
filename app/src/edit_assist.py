@@ -37,6 +37,7 @@ from config import (
     LLM_MODEL,
 )
 from src import chunker
+from src.md_syntax import source_page_anchor, source_page_label
 from src.frontmatter import CaseInsensitiveDict
 from src import llm_backend
 from src import timefmt
@@ -215,7 +216,9 @@ def _format_passages(chunks: list[dict]) -> str:
         header = r.get("header_path", "") or ""
         snippet = (r.get("content", "") or "")[:300]
         prefix = "[linked] " if r.get("source") == "graph" else ""
-        lines.append(f"- {prefix}[[/{wiki_path}]] > {header}\n  {snippet}")
+        page = source_page_label(r.get("page_start"), r.get("page_end"))
+        page = f" ({page})" if page else ""
+        lines.append(f"- {prefix}[[/{wiki_path}]] > {header}{page}\n  {snippet}")
     return "\n".join(lines)
 
 
@@ -872,23 +875,29 @@ def _split_choices(text: str, limit: int) -> list[str]:
 
 # Reads an editor tool may aim at the page being edited. The copy on disk can be
 # behind what's on screen, so those calls are answered from the live buffer.
-_BUFFER_READS = ("read_document", "get_outline")
+_BUFFER_READS = ("read_document", "get_outline", "read_section")
 
 
-def _names_current_doc(args: dict | None, doc_id: str | None) -> bool:
-    """Whether a read_document/get_outline call names the page being edited."""
+def _names_current_doc(args: dict | None, doc_id: str | None, vault: str = "") -> bool:
+    """Whether a buffer-read call (see _BUFFER_READS) names the page being edited,
+    by path or - resolved like a wikilink - by bare name."""
     if not doc_id:
         return False
-    from src.agent_capabilities import _doc_id
+    from src.agent_capabilities import _doc_id, resolve_existing_doc_id
+    raw = str((args or {}).get("doc_id") or "")
     try:
-        target = _doc_id(str((args or {}).get("doc_id") or ""))
+        target = _doc_id(raw)
+        if not target:
+            return False
+        if target.casefold() != doc_id.casefold() and vault:
+            target = _doc_id(resolve_existing_doc_id(vault, raw)[0])
     except Exception:
         return False
-    return bool(target) and target.casefold() == doc_id.casefold()
+    return target.casefold() == doc_id.casefold()
 
 
 def _read_live_buffer(name: str, args: dict | None, content: str) -> str:
-    """read_document / get_outline for the page being edited, answered from the
+    """read_document / get_outline / read_section for the page being edited, answered from the
     unsaved buffer. Args go through the same schema and coercer as a disk read."""
     from src import md_sections
     from src.agent_capabilities import (READ_DOC_DEFAULT_CHARS, _registry,
@@ -899,8 +908,17 @@ def _read_live_buffer(name: str, args: dict | None, content: str) -> str:
     if name == "get_outline":
         return (md_sections.build_outline(md_sections.parse_sections(content))
                 or "(document has no headings)")
+    max_chars = kwargs.get("max_chars", READ_DOC_DEFAULT_CHARS)
+    if name == "read_section":
+        from src.agent_capabilities import _resolve_section
+        section, err = _resolve_section(md_sections.parse_sections(content),
+                                        kwargs.get("section_heading") or "",
+                                        kwargs.get("section_index"))
+        if err:
+            return f"read_section: {err}"
+        content = md_sections.section_body(content, section)
     return ("(This is the page being edited - its current, unsaved text.)\n\n"
-            + window_text(content, kwargs.get("max_chars", READ_DOC_DEFAULT_CHARS)))
+            + window_text(content, max_chars, kwargs.get("offset")))
 
 # A model told to "output only the text" often still wraps the whole reply in a
 # bare ``` fence (quoting habit). Inserted literally that corrupts the document,
@@ -1171,12 +1189,20 @@ def _cite_candidates(
             if distance is not None
             else round(float(r.get("rrf_score") or 0.0), 4)
         )
+        # A chunk from an ingested document cites its source page: the anchor
+        # opens that page's viewer, which a heading anchor cannot.
+        page = r.get("page_start")
+        if page is not None:
+            anchor = source_page_anchor(page)
+        else:
+            anchor = _slugify_heading(leaf_heading) if leaf_heading else ""
         out.append({
             "doc_id": doc_id,
             "title": r.get("doc_title", "") or wiki_path,
             "wiki_path": wiki_path,
             "header_path": header_path,
-            "header_anchor": _slugify_heading(leaf_heading) if leaf_heading else "",
+            "header_anchor": anchor,
+            "page_label": source_page_label(page, r.get("page_end")),
             "snippet": content[:_CITE_SNIPPET_CHARS],
             "quote": _clean_quote(content, _CITE_QUOTE_CHARS),
             "match_type": "semantic",
@@ -1988,7 +2014,7 @@ async def _run_editor_tool(llm_mgr, slug: str, actx: "AssistContext"):
                                kwargs.get("ledger", ""),
                                kwargs.get("max_rows", RECALL_DEFAULT_ROWS))
         if name in _BUFFER_READS and content is not None \
-                and _names_current_doc(args, actx.doc_id):
+                and _names_current_doc(args, actx.doc_id, vault):
             return _read_live_buffer(name, args, content)
         return await cap_map[name]["execute"](name, args, vault, status_cb)
 

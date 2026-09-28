@@ -122,6 +122,23 @@ def _step_agent_staging_ops(cur) -> list[str]:
     return added
 
 
+def _step_chunk_source_pages(cur) -> list[str]:
+    """chunks.page_start / page_end: the source pages a chunk spans. NULL until a
+    forced reindex re-chunks the pages that carry page markers."""
+    cur.execute("""
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'chunks'
+          AND column_name IN ('page_start', 'page_end')
+    """)
+    have = {r[0] for r in cur.fetchall()}
+    added = []
+    for column in ("page_start", "page_end"):
+        if column not in have:
+            cur.execute(f"ALTER TABLE chunks ADD COLUMN IF NOT EXISTS {column} INTEGER")
+            added.append(f"chunks.{column}")
+    return added
+
+
 # Append-only. Each entry is (name, fn) where fn(cur) -> list of descriptions of
 # what it changed, empty when there was nothing to do. Order is irrelevant by
 # construction (every step is self-checking), but keep it chronological so the
@@ -129,6 +146,7 @@ def _step_agent_staging_ops(cur) -> list[str]:
 STEPS = [
     ("naive timestamps -> timestamptz", _step_naive_timestamps_to_timestamptz),
     ("agent_staging page ops", _step_agent_staging_ops),
+    ("chunk source pages", _step_chunk_source_pages),
 ]
 
 

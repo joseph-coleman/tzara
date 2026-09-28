@@ -6,6 +6,7 @@
 #}
 
 {% extends "base.html" %}
+{% import "_canvas_theme.html" as ct %}
 
 
 {% block base_header %}
@@ -20,6 +21,11 @@
     <script src="/template/{{theme}}/wikilink_complete.js"></script>
     <script src="/template/{{theme}}/edit_keys.js"></script>
     <script src="/template/{{theme}}/edit_draft.js"></script>
+    <script src="/template/{{theme}}/side_pane.js"></script>
+    {# A .canvas in the side pane: the same read-only view and theme bridge as an
+       inline ![[Board.canvas]] embed (tzara-canvas.js loads on first use). #}
+    <script src="/template/{{theme}}/canvas_view.js"></script>
+    {{ ct.canvas_theme('.canvas-embed-mount') }}
 
     <script>
     async function moveDocument(button){
@@ -56,25 +62,38 @@
     }
 
     async function editPreview(button){
+        // With the side pane open the preview renders there, beside the text,
+        // rather than above the editor.
+        if (window.sidePane && window.sidePane.isOpen()) {
+            window.sidePane.show("preview");
+        } else {
+            const area = document.getElementById("preview_area");
+            await renderPreview(area);
+            if (window.tzaraRenderMermaid) window.tzaraRenderMermaid(area);
+        }
+        return false;
+    }
+
+    // Render markdown into `target` as the page view would show it: the editor
+    // buffer as this page by default, or `opts.markdown` as page
+    // `opts.documentName` (whose folder its relative links resolve against).
+    // `opts.sourceLines` tags its blocks with their source lines (side_pane.js).
+    async function renderPreview(target, opts = {}){
         const edit_form = document.querySelector("form[name='edit_document_form']");
         const input_document_name = edit_form.querySelector("input[name='document_name']");
-        const markdown = window.cmView.state.doc.toString();
-        const document_name = input_document_name.value;
+        const markdown = opts.markdown ?? window.cmView.state.doc.toString();
+        const document_name = opts.documentName ?? input_document_name.value;
 
         const formData = new FormData();
         formData.append("markdown", markdown);
         formData.append("document_name", document_name);
+        if (opts.sourceLines) formData.append("source_lines", "true");
 
         const response = await fetch("/api/markdown/", {method:"POST", body: formData});
-        const formatted_markdown = await response.text();
-        const preview_area = document.getElementById("preview_area");
-
-        preview_area.innerHTML = formatted_markdown;
+        target.innerHTML = await response.text();
 
         // Re-render any math in the freshly injected preview (shared config in math.js).
-        if (window.tzaraRenderMath) window.tzaraRenderMath(preview_area);
-
-        return false;
+        if (window.tzaraRenderMath) window.tzaraRenderMath(target);
     }
     </script>
 
@@ -261,6 +280,128 @@
             flex: 1 1 20em;
         }
 
+        /* Side pane (side_pane.js). body.split puts the form (editor above its
+           buttons) and the pane side by side at full width, split by a draggable
+           divider (--side-pane-left/right, fr). The editor is a viewport tall;
+           the pane stays in view (sticky) while the page scrolls to the buttons.
+           !important because the editor's size is inline (resize:both). Below
+           the width two columns of prose need, the pane stacks under the form. */
+        #side_pane {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+            border: 1px solid var(--darker);
+        }
+        #side_pane[hidden] {
+            display: none;
+        }
+        .side-pane-bar {
+            display: flex;
+            align-items: center;
+            gap: var(--space-md);
+            padding: var(--space-xs) var(--space-sm);
+            border-bottom: 1px solid var(--lighter);
+            font-size: var(--text-smd);
+        }
+        .side-pane-bar .side-pane-doc {
+            flex: 0 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .side-pane-bar .side-pane-back,
+        .side-pane-bar .side-pane-doc {
+            padding: var(--space-xxs) var(--space-sm);
+            font-size: var(--text-sm);
+        }
+        .side-pane-bar label[hidden] {
+            display: none;
+        }
+        .side-pane-bar .side-pane-revision {
+            max-width: 22em;
+        }
+        .side-pane-note {
+            padding: 0 var(--space-md);
+            color: var(--darker);
+        }
+        .side-pane-bar .side-pane-close {
+            margin-left: auto;
+            padding: var(--space-xxs) var(--space-sm);
+            font-size: var(--text-sm);
+        }
+        .side-pane-body {
+            flex: 1;
+            min-height: 0;
+            overflow: auto;
+        }
+        .side-pane-frame {
+            display: block;
+            width: 100%;
+            height: 100%;
+            border: 0;
+        }
+        .side-pane-image {
+            max-width: 100%;
+        }
+        .side-pane-markdown-view,
+        .side-pane-canvas {
+            height: 100%;
+        }
+        .side-pane-divider {
+            cursor: col-resize;
+            touch-action: none;
+        }
+        .side-pane-divider:hover,
+        .side-pane-divider.dragging {
+            background: var(--lighter);
+        }
+        /* Keyboard focus (Tab, then arrows move it): the site's focused-button
+           colors. :focus-visible, so grabbing it with the mouse shows only hover. */
+        .side-pane-divider:focus-visible {
+            outline: 2px solid var(--base-180-darker);
+            outline-offset: -2px;
+            background: var(--base-180-lighter);
+        }
+        .side-pane-preview {
+            display: flow-root;   /* contain floats, as #preview_area does */
+            padding: 0 var(--space-md);
+        }
+        body.split #document {
+            width: auto;
+            margin: 0 var(--space-lg);
+        }
+        @media (min-width: 1000px) {
+            body.split #edit_split {
+                display: grid;
+                grid-template-columns: minmax(0, var(--side-pane-left, 1fr)) var(--space-sm)
+                                       minmax(0, var(--side-pane-right, 1fr));
+                align-items: start;
+            }
+            body.split #editor-container {
+                width: auto !important;
+                height: calc(100vh - 2 * var(--space-sm)) !important;
+                resize: none !important;
+            }
+            body.split #side_pane {
+                position: sticky;
+                top: var(--space-sm);
+                height: calc(100vh - 2 * var(--space-sm));
+            }
+            body.split .side-pane-divider {
+                align-self: stretch;
+            }
+        }
+        @media (max-width: 999px) {
+            .side-pane-divider {
+                display: none;
+            }
+            body.split #side_pane {
+                height: 80vh;
+                margin-top: var(--space-md);
+            }
+        }
+
 
     </style>
 
@@ -326,6 +467,24 @@
             : initialDoc;
         let diffOn = false;
 
+        // Side pane (side_pane.js): opened by #side_pane_button, never by default.
+        const sidePane = window.SidePane ? window.SidePane.create({
+            button: document.getElementById("side_pane_button"),
+            pane: document.getElementById("side_pane"),
+            divider: document.querySelector(".side-pane-divider"),
+            jupyterScript: "/template/{{theme}}/jupyter.js",
+            sourceUrl: container.dataset.sourceUrl,
+            sourceKind: container.dataset.sourceKind,
+            vault: container.dataset.vault,
+            pagePath: container.dataset.source,
+            renderPreview,
+        }) : null;
+        window.sidePane = sidePane;
+        // The pane takes over the preview; one left above the editor would repeat it.
+        if (sidePane) document.getElementById("side_pane_button").addEventListener("click", () => {
+            document.getElementById("preview_area").replaceChildren();
+        });
+
         // Optional: Customizing the Python LanguageDescription to include 'jupyter'
         const pythonLang = languages.find(l => l.name === "Python");
         if (pythonLang && !pythonLang.alias.includes("jupyter")) {
@@ -368,6 +527,7 @@
                     ...(window.EditAssist ? window.EditAssist.extension() : []),
                     ...(window.EditKeys ? window.EditKeys.extension() : []),
                     ...(draft ? [draft.extension] : []),
+                    ...(sidePane ? [sidePane.extension] : []),
                     ...(window.WikilinkComplete
                         ? window.WikilinkComplete.extension(document.getElementById("editor-container").dataset)
                         : []),
@@ -476,6 +636,7 @@
         // Expose globally for upload handler and preview
         window.cmView = cmView;
         if (draft) draft.bind(cmView);
+        if (sidePane) sidePane.bind(cmView);
         new ResizeObserver(() => cmView.requestMeasure()).observe(document.getElementById("editor-container"));
 
         // --- Unified diff toggle ---------------------------------------------
@@ -749,11 +910,12 @@
 
     <div id="preview_area"></div>
 
+    <div id="edit_split">
     <form action="/save/" method="post" name="edit_document_form">
         <textarea id="editor-initial-content" style="display:none">{{document}}</textarea>
         {% if staged %}<textarea id="editor-baseline-content" style="display:none">{{baseline_document}}</textarea>{% endif %}
         <div id="edit_banner" role="status" hidden></div>
-        <div id="editor-container" data-vault="{{vault}}" data-source="{{move_source_rel}}" data-revision="{{revision or ''}}"{% if staged %} data-staged-row="{{staged.row_id}}" data-staged-run="{{staged.run_id}}" data-staged-agent="{{staged.agent}}" data-staged-note="{{staged.note}}"{% endif %} style="resize:both; overflow:hidden; height:50vh; min-height:80px; border:1px solid var(--darker);"></div>
+        <div id="editor-container" data-vault="{{vault}}" data-source="{{move_source_rel}}" data-revision="{{revision or ''}}" data-source-url="{{source_url}}" data-source-kind="{{source_kind}}"{% if staged %} data-staged-row="{{staged.row_id}}" data-staged-run="{{staged.run_id}}" data-staged-agent="{{staged.agent}}" data-staged-note="{{staged.note}}"{% endif %} style="resize:both; overflow:hidden; height:50vh; min-height:80px; border:1px solid var(--darker);"></div>
         <input type="hidden" name="markdown" id="editor-hidden-input" value="">
         <input type="hidden" name="base_hash" value="{{base_hash}}">
         <br />
@@ -767,6 +929,8 @@
         <button type="button" name="diff_button" id="diff_button" aria-pressed="false"
                 data-command="Show changes" data-command-key="Mod-Shift-d"
                 title="Show what changed since you opened this page (Ctrl+Shift+D)">Show changes</button>
+        <button type="button" id="side_pane_button" aria-pressed="false" data-command="Show side pane"
+                title="Show the source document or a preview beside the editor">Side pane</button>
         {% if document_mode == "edit" and not staged %}
         <button name="delete_button" value="true"
                 data-command="Delete page" data-command-confirm="Delete this page?">Delete</button>
@@ -795,6 +959,30 @@
         <div id="queueInfo" class="queue-info"></div>
             
     </form>
+    {# Side pane (side_pane.js), OUTSIDE the form: rendered markdown brings its
+       own buttons (Jupyter cells), which inside the form would submit it, i.e.
+       save the page. The divider between the columns resizes them. #}
+    <div class="side-pane-divider" role="separator" aria-orientation="vertical"
+         aria-label="Resize the side pane" title="Drag to resize; double-click to reset" hidden></div>
+    <aside id="side_pane" aria-label="Side pane" hidden>
+        <div class="side-pane-bar">
+            <button type="button" class="side-pane-back" title="Back" aria-label="Back" hidden>&#x2039;</button>
+            <select aria-label="Show in the side pane">
+                {% if source_url %}<option value="source">Source: {{ source_name }}</option>{% endif %}
+                <option value="preview">Preview</option>
+                {% if has_history %}<option value="revision">Revision</option>{% endif %}
+                <option value="page">Another page</option>
+            </select>
+            <select class="side-pane-revision" aria-label="Revision to show" hidden></select>
+            <button type="button" class="side-pane-doc" title="Choose a page or file (the Mod-P palette)" hidden>Choose a page&#x2026;</button>
+            <label class="side-pane-markdown" title="Show the markdown source instead of the rendered page" hidden><input type="checkbox"> Markdown</label>
+            <label class="side-pane-follow" title="Keep the pane in step with the editor: the source page the cursor is on, or the part of the preview being edited"><input type="checkbox" checked> Follow editor</label>
+            <span class="side-pane-page"></span>
+            <button type="button" class="side-pane-close" title="Close the side pane">&#x2715;</button>
+        </div>
+        <div class="side-pane-body"></div>
+    </aside>
+    </div>
 
 </div>
 {% endblock content %}

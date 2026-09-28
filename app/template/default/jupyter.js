@@ -145,9 +145,12 @@
             );
 
             ws.onopen = () => {
+                // The kernel is the page's: the editor's side pane names the
+                // page it previews (TZARA_KERNEL_PAGE, its /wiki/ path), so
+                // cells there share the page view's kernel and folder.
                 ws.send(JSON.stringify({
                     action: "connect",
-                    page_id: window.location.pathname
+                    page_id: window.TZARA_KERNEL_PAGE || window.location.pathname
                 }));
             };
 

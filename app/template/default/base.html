@@ -58,6 +58,38 @@
     }
     </script>
 
+    {# Source page markers (<!-- page N --> on ingested pages) render as closed
+       <details> whose viewer holds data-src; load it on first open. `toggle`
+       does not bubble, so listen in the capture phase - that also covers
+       markdown inserted after load (edit preview, chat, transclusions). #}
+    <script>
+    document.addEventListener('toggle', function (e) {
+        var d = e.target;
+        if (!d.open || !d.classList || !d.classList.contains('source-page')) return;
+        var v = d.querySelector('[data-src]');
+        if (v) { v.src = v.dataset.src; v.removeAttribute('data-src'); }
+    }, true);
+    // A #page-N fragment (a page citation) opens that page's viewer.
+    function openSourcePageFromHash() {
+        var id = decodeURIComponent(location.hash.slice(1));
+        var d = id && document.getElementById(id);
+        if (d && d.classList.contains('source-page')) d.open = true;
+    }
+    document.addEventListener('DOMContentLoaded', openSourcePageFromHash);
+    window.addEventListener('hashchange', openSourcePageFromHash);
+
+    // Draw the mermaid diagrams in markdown inserted after load (the editor's
+    // preview and side pane); a page rendered with them loads mermaid below.
+    // Mermaid is fetched only once a diagram needs it.
+    window.tzaraRenderMermaid = async function (root) {
+        var nodes = root.querySelectorAll('pre.mermaid:not([data-processed])');
+        if (!nodes.length) return;
+        var mermaid = (await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')).default;
+        mermaid.initialize({ startOnLoad: false });
+        await mermaid.run({ nodes: Array.from(nodes) });
+    };
+    </script>
+
     {{scripts}}
     {{css}}
 
@@ -95,8 +127,10 @@
     {% if has_canvas_embed %}
     {# Loaded only on pages that embed a .canvas (set by tzara_has_canvas_embed).
        Each ![[Board.canvas]] became a .canvas-embed card with a mount div; this
-       hydrates every mount into a pan/zoom read-only TzaraCanvas. #}
+       hydrates every mount into a pan/zoom read-only TzaraCanvas
+       (canvas_view.js, shared with the editor's side pane). #}
     <script src="/template/{{theme}}/tzara-canvas.js"></script>
+    <script src="/template/{{theme}}/canvas_view.js"></script>
     {# .canvas-embed* card/toolbar layout now lives in tzara.css (sitewide). #}
     {# Shared theme bridge (see _canvas_theme.html), keyed to the mount CLASS
        because embeds can appear many times per page (no #id). Uses the solid
@@ -105,72 +139,12 @@
     {{ ct.canvas_theme('.canvas-embed-mount') }}
     <script>
     document.addEventListener('DOMContentLoaded', () => {
-        // Vault scopes /raw links for any images/files referenced inside the canvas.
         const EMBED_VAULT = {{ vault|default('main', true)|tojson }};
-
-        document.querySelectorAll('.canvas-embed-mount[data-canvas-src]').forEach(async (mount) => {
-            try {
-                const resp = await fetch(mount.getAttribute('data-canvas-src'));
-                if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                const data = await resp.json();
-
-                // Pan/zoom but never editable: readOnly disables every edit
-                // permission while leaving the non-mutating perms (pan, zoom,
-                // select) live. Under readOnly the canvas toolbar is left visible
-                // and renders ONLY zoom-in / zoom-out / reset -- every other
-                // built-in button is gated on not-readOnly (see TzaraCanvas docs).
-                // We pin it bottom-right + vertical. The node/edge toolbars stay
-                // hidden (they're selection-driven editing chrome).
-                const canvas = new TzaraCanvas.Canvas(mount, data, {
-                    readOnly: true,
-                    toolbars: {
-                        canvas: { position: 'bottom-right', orientation: 'vertical' },
-                        node: { hidden: true },
-                        edge: { hidden: true },
-                    },
-                    allowEmbeds: false,
-                    createNodeOnDrop: false,
-                    showGrid: false,
-                    snapToGrid: false,
-                    nodeAlignment: false,
-                    backgroundColor: 'var(--bg-color)',
-                    resolveFile: (path) => '/raw/' + EMBED_VAULT + '/' + String(path || '').replace(/^\/+/, ''),
-                    convertMarkdown: async (md, path) => {
-                        const fd = new FormData();
-                        fd.append('markdown', md);
-                        // Carry the canvas's vault (and, for a file node, its source
-                        // path) so /api/markdown/ resolves wikilinks in THIS vault and
-                        // emits /wiki/{vault}/ hrefs. Without a document_name the server
-                        // falls back to the default vault.
-                        const rel = String(path || '').replace(/^\/+/, '');
-                        fd.append('document_name', 'wiki/' + EMBED_VAULT + '/' + rel);
-                        const r = await fetch('/api/markdown/', { method: 'POST', body: fd });
-                        return await r.text();
-                    },
+        document.querySelectorAll('.canvas-embed-mount[data-canvas-src]').forEach((mount) => {
+            window.tzaraMountCanvas(mount, mount.getAttribute('data-canvas-src'), EMBED_VAULT)
+                .catch(() => {
+                    mount.innerHTML = '<div class="canvas-embed-error">Could not load canvas.</div>';
                 });
-                canvas.defaultNodeStyle({
-                    borderRadius: '8px',
-                    fontFamily: 'Helvetica, Arial, system-ui, "Segoe UI", Roboto, sans-serif',
-                });
-
-                // The built-in 'reset' button resets zoom to 100% and centers,
-                // which isn't "fit to view". Swap it for a real fit-all button so
-                // the trio reads zoom-in / zoom-out / fit (matches the /graph
-                // "fit" control, which also calls camera.fitAll).
-                const cbar = canvas.ui.toolbar.canvas;
-                cbar.removeButton('reset');
-                cbar.addButton({
-                    key: 'fit',
-                    emoji: '🎯',
-                    title: 'Fit to view',
-                    onClick: ({ canvas }) => { try { canvas.camera.fitAll({ padding: 40 }); } catch (e) { /* no-op */ } },
-                }, { after: 'zoomOut' });
-
-                // Frame the whole board within the fixed embed height.
-                try { canvas.camera.fitAll({ padding: 40 }); } catch (e) { /* no-op */ }
-            } catch (e) {
-                mount.innerHTML = '<div class="canvas-embed-error">Could not load canvas.</div>';
-            }
         });
     });
     </script>

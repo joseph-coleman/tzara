@@ -238,6 +238,22 @@ def _finalize_tool_calls(acc: dict[int, dict]) -> tuple[list[dict] | None, str |
     return calls, None
 
 
+def _collect_usage(obj: dict, usage: dict) -> None:
+    """Fold one /v1 response or stream chunk's accounting into `usage`, keyed as
+    ChatStreamChunk fields. finish_reason and usage arrive on different stream
+    chunks (llama.cpp sends usage last with empty choices)."""
+    u = obj.get("usage") or {}
+    if u.get("prompt_tokens") is not None:
+        usage["prompt_tokens"] = u["prompt_tokens"]
+    if u.get("completion_tokens") is not None:
+        usage["completion_tokens"] = u["completion_tokens"]
+    for choice in obj.get("choices") or []:
+        if choice.get("finish_reason"):
+            usage["finish_reason"] = choice["finish_reason"]
+    if isinstance(obj.get("timings"), dict):      # llama.cpp server extension
+        usage["timings"] = obj["timings"]
+
+
 class _OpenAIChatMixin:
     """The five inference methods, routed through an OpenAI-compatible /v1 server.
 
@@ -269,6 +285,9 @@ class _OpenAIChatMixin:
             "messages": _to_openai_messages(messages, system),
             "stream": stream,
         }
+        if stream:
+            # Final chunk carries prompt/completion token counts (usage accounting).
+            body["stream_options"] = {"include_usage": True}
         # A call that is already bypassing the cache must not CONSUME the
         # session's one-shot token: the token means "the next call that would
         # otherwise restore a prefix", and this one would not. Reading it here
@@ -299,6 +318,7 @@ class _OpenAIChatMixin:
         self.touch()  # type: ignore[attr-defined]
         body = self._v1_body(messages, system, tools=tools, stream=True)
         acc: dict[int, dict] = {}
+        usage: dict = {}
         try:
             async with self._v1_client.stream(
                 "POST", f"{self._v1_base}/chat/completions", json=body
@@ -314,6 +334,7 @@ class _OpenAIChatMixin:
                         obj = json.loads(payload)
                     except ValueError:
                         continue
+                    _collect_usage(obj, usage)
                     choice = (obj.get("choices") or [{}])[0]
                     delta = choice.get("delta", {}) or {}
                     content = delta.get("content")
@@ -333,7 +354,9 @@ class _OpenAIChatMixin:
             return
 
         tool_calls, err = _finalize_tool_calls(acc)
-        yield ChatStreamChunk(token="", done=True, tool_calls=tool_calls, error=err)
+        self.last_usage = usage
+        yield ChatStreamChunk(token="", done=True, tool_calls=tool_calls, error=err,
+                              **usage)
 
     async def chat_stream(
         self, messages: list[dict], system: str | None = None, model: str | None = None,
@@ -342,6 +365,7 @@ class _OpenAIChatMixin:
         including the per-call `model` override used by the /edit/ path."""
         self.touch()  # type: ignore[attr-defined]
         body = self._v1_body(messages, system, stream=True, model=model)
+        usage: dict = {}
         async with self._v1_client.stream(
             "POST", f"{self._v1_base}/chat/completions", json=body
         ) as resp:
@@ -356,22 +380,45 @@ class _OpenAIChatMixin:
                     obj = json.loads(payload)
                 except ValueError:
                     continue
+                _collect_usage(obj, usage)
                 choice = (obj.get("choices") or [{}])[0]
                 token = (choice.get("delta", {}) or {}).get("content")
                 if token:
                     yield token
+        self.last_usage = usage
 
     async def _chat_once(self, messages, system, *, model=None, max_tokens=None,
-                         no_cache=False) -> dict:
+                         no_cache=False, temperature=None) -> dict:
         """Non-streaming /v1 chat; returns the raw OpenAI message dict."""
+        choice = await self.chat_choice(messages, system, model=model,
+                                        max_tokens=max_tokens, no_cache=no_cache,
+                                        temperature=temperature)
+        return choice.get("message", {}) or {}
+
+    async def chat_choice(self, messages, system=None, *, model=None,
+                          max_tokens=None, no_cache=False, temperature=None,
+                          extra_body: dict | None = None) -> dict:
+        """Non-streaming /v1 chat returning the whole first choice, so callers can
+        read `finish_reason` beside the message. User `content` may be an OpenAI
+        parts list (text + image_url); it passes through untranslated.
+        `extra_body` adds server-specific fields (e.g. llama.cpp's
+        `chat_template_kwargs`); servers ignore fields they do not know."""
         self.touch()  # type: ignore[attr-defined]
         body = self._v1_body(messages, system, stream=False, model=model,
                              no_cache=no_cache)
         if max_tokens:
             body["max_tokens"] = max_tokens
+        if temperature is not None:
+            body["temperature"] = temperature
+        if extra_body:
+            body.update(extra_body)
         resp = await self._v1_client.post(f"{self._v1_base}/chat/completions", json=body)
         resp.raise_for_status()
-        return (resp.json().get("choices") or [{}])[0].get("message", {}) or {}
+        data = resp.json()
+        usage: dict = {}
+        _collect_usage(data, usage)
+        self.last_usage = usage
+        return (data.get("choices") or [{}])[0] or {}
 
     async def generate(self, prompt: str, max_tokens: int | None = None) -> str:
         """Single-prompt completion, expressed as a one-message /v1 chat so it
@@ -486,12 +533,16 @@ class LemonadeBackend(HybridBackend):
         model. Authoritative for budgeting -- it's what Lemonade really loaded, which
         may differ from the ask. None when the model isn't loaded (then the base
         precedence falls through to the ask, then the /v1/models ceiling)."""
-        entry = self._entry_for(await self._health_models(), self.model)
-        if entry is not None:
-            cs = (entry.get("recipe_options") or {}).get("ctx_size")
-            if isinstance(cs, int) and cs > 0:
-                return cs
-        return None
+        _loaded, ctx = await self.loaded_state(self.model)
+        return ctx
+
+    async def loaded_state(self, model_name: str) -> tuple[bool, int | None]:
+        """(resident?, loaded ctx_size or None) from the /v1/health process view."""
+        entry = self._entry_for(await self._health_models(), model_name)
+        if entry is None:
+            return False, None
+        cs = (entry.get("recipe_options") or {}).get("ctx_size")
+        return True, cs if isinstance(cs, int) and cs > 0 else None
 
     # --- The ASK: request a specific window via /v1/load ---
     async def _load(self, ctx_size: int | None = None):
@@ -582,14 +633,32 @@ class LemonadeBackend(HybridBackend):
             status["context_length"] = None
         if entry is not None:
             status["device"] = entry.get("device")
-            # No truthful per-model VRAM on unified memory; report the HOST figure
-            # from /v1/system-stats, honestly labeled by the render layer.
-            stats = await self._system_stats()
-            if stats.get("vram_gb") is not None:
-                status["vram_gb"] = stats["vram_gb"]
-            if stats.get("memory_gb") is not None:
-                status["memory_gb"] = stats["memory_gb"]
         return status
+
+    async def list_loaded(self) -> list[dict] | None:
+        """The /v1/health process view. No per-model size: unified memory has no
+        truthful per-model figure (see host_memory)."""
+        models = await self._health_models()
+        if not self._health_reachable:
+            return None
+        loaded = []
+        for m in models:
+            ctx = (m.get("recipe_options") or {}).get("ctx_size")
+            loaded.append({
+                "name": m.get("model_name", ""),
+                "ctx": ctx if isinstance(ctx, int) and ctx > 0 else None,
+                "device": m.get("device"),
+                "size": None,
+                "size_vram": None,
+            })
+        return loaded
+
+    async def host_memory(self) -> dict | None:
+        """HOST figures from /v1/system-stats, reported whether or not anything is
+        loaded: the per-model /api/ps VRAM is a token value on unified memory."""
+        stats = await self._system_stats()
+        mem = {k: stats[k] for k in ("vram_gb", "memory_gb") if stats.get(k) is not None}
+        return mem or None
 
     async def get_model_info(self, model_name: str) -> dict | None:
         """Loaded-model info for the embedding section. Lemonade's health entry carries
@@ -648,6 +717,12 @@ class OpenAIBackend(_OpenAIChatMixin, NativeLLMManager):
     async def is_any_model_loaded(self, model_name: str) -> bool:
         return True
 
+    async def loaded_state(self, model_name: str) -> tuple[bool, int | None]:
+        return True, None
+
+    async def list_loaded(self) -> list[dict] | None:
+        return None  # no process view on a pure /v1 server
+
     async def get_model_info(self, model_name: str) -> dict | None:
         return None  # no ps() equivalent
 
@@ -669,7 +744,7 @@ class OpenAIBackend(_OpenAIChatMixin, NativeLLMManager):
         yield {"status": "pull not supported by this OpenAI-compatible backend",
                "completed": None, "total": None, "digest": None}
 
-    async def set_model(self, new_model: str):
+    async def set_model(self, new_model: str, unload_old: bool = True):
         self.model = new_model
         self._capabilities = None
         self._context_length = None

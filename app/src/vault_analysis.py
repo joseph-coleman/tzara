@@ -19,6 +19,8 @@ so an agent never flags its own output. Functions are synchronous psycopg2
 off the event loop and enforces the schemas' parameter bounds.
 """
 
+import re
+
 import psycopg2.extras
 
 from config import AGENT_OUTPUT_DIR
@@ -223,6 +225,126 @@ def list_stale_stubs(vault_id: str, conn=None,
     return [d for _, d in stale[:limit]]
 
 
+# A page whose body lines are at least this share of linked list items is an
+# index page (a hub): short by design, so never a page that "needs expanding".
+# Measured on the expanse vault: its six hubs are 0.72-0.93, detail pages with a
+# Connections/Related list top out near 0.65.
+_INDEX_PAGE_LINK_SHARE = 0.7
+
+
+def _is_index_page(vault_id: str, doc_id: str) -> bool:
+    """Whether a page is mostly a list of links (see _INDEX_PAGE_LINK_SHARE)."""
+    from src import md_syntax
+    from src.chunker import extract_page_links
+    from src.wikidoc import WikiDoc
+
+    try:
+        read = WikiDoc.read_text(vault_id, doc_id)
+    except ValueError:
+        return False
+    if read is None:
+        return False
+    lines = [ln for ln in WikiDoc.strip_frontmatter(read[0]).split("\n")
+             if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        return False
+    item = re.compile(r"^[ \t]*" + md_syntax.MD_LIST_MARKER_RE)
+    linked = sum(1 for ln in lines if item.match(ln) and extract_page_links(ln))
+    return linked / len(lines) >= _INDEX_PAGE_LINK_SHARE
+
+
+def list_thin_pages(vault_id: str, conn=None,
+                    limit: int = 20,
+                    path_prefix: str = "") -> list[dict]:
+    """Pages that most need expanding: thin for this vault, weighted by how many
+    pages link to them.
+
+    Thin is relative - shorter than the vault's median page - so it adapts to how
+    much a vault's pages usually say, and it has no age test, unlike
+    list_stale_stubs, whose "untouched for months" rule finds abandoned pages but
+    hides every thin page of a vault still being written. Size is the indexed
+    text; a page the index holds nothing for (an empty page, or one not indexed
+    yet) is measured from its file, so an empty page counts as 0, the thinnest
+    there is. Pages kept out of the index on purpose (`Index: false`, excluded
+    folders, agent output) are left out, as are index pages (hubs, mostly a list
+    of links), which are short by design.
+
+    Ranked by (inbound_links + 1) x (1 - chars/typical_chars): how far short of a
+    typical page it falls, scaled up by the pages that send readers to it. The +1
+    keeps a page nothing links to in the running on its shortfall alone - an
+    empty page made by hand usually has no links yet."""
+    from src.rag_indexer import is_excluded, rag_index_enabled
+    from src.wikidoc import WikiDoc
+
+    own = conn is None
+    if own:
+        conn = _get_pg_connection()
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(
+            """
+            SELECT d.doc_id, d.title, COALESCE(SUM(LENGTH(c.content)), 0) AS chars
+            FROM documents d
+            LEFT JOIN chunks c ON c.vault_id = d.vault_id AND c.doc_id = d.doc_id
+            WHERE d.vault_id = %s AND d.doc_exists = TRUE AND d.rag_indexed = TRUE
+            GROUP BY d.doc_id, d.title
+            """,
+            (vault_id,),
+        )
+        indexed = {r["doc_id"]: r for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT target_doc_id AS doc_id, COUNT(DISTINCT source_doc_id) AS inbound
+            FROM edges
+            WHERE vault_id = %s AND resolved = TRUE AND source_doc_id <> target_doc_id
+            GROUP BY target_doc_id
+            """,
+            (vault_id,),
+        )
+        inbound = {r["doc_id"]: int(r["inbound"]) for r in cur.fetchall()}
+    finally:
+        if own:
+            conn.close()
+
+    # Every page on disk, the way the indexer decides what is a page.
+    prefix = (path_prefix or "").strip().lstrip("/")
+    pages = []
+    for rel in vault_index.get_index(vault_id)[0]:
+        if (not rel.lower().endswith(".md") or is_excluded(rel)
+                or rel.startswith(AGENT_OUTPUT_DIR + "/") or not rel.startswith(prefix)):
+            continue
+        if rel in indexed:
+            pages.append((rel, indexed[rel]["title"], int(indexed[rel]["chars"])))
+            continue
+        try:
+            read = WikiDoc.read_text(vault_id, rel)
+        except ValueError:
+            continue
+        if read is None or not rag_index_enabled(WikiDoc.parse_frontmatter(read[0])):
+            continue
+        body = WikiDoc.strip_frontmatter(read[0]).strip()
+        pages.append((rel, rel.rsplit("/", 1)[-1][:-3], len(body)))
+    if not pages:
+        return []
+
+    sizes = sorted(chars for _, _, chars in pages)
+    mid = len(sizes) // 2
+    typical = sizes[mid] if len(sizes) % 2 else (sizes[mid - 1] + sizes[mid]) / 2
+
+    out = []
+    for rel, title, chars in pages:
+        if chars >= typical or _is_index_page(vault_id, rel):
+            continue
+        links = inbound.get(rel, 0)
+        out.append({"doc_id": rel, "title": title, "chars": chars,
+                    "typical_chars": int(typical), "inbound_links": links,
+                    "_score": (links + 1) * (1 - chars / typical)})
+    out.sort(key=lambda d: (-d["_score"], d["chars"]))
+    for d in out:
+        del d["_score"]
+    return out[:limit]
+
+
 def list_broken_links(vault_id: str, conn=None,
                       limit: int = 50,
                       path_prefix: str = "") -> list[dict]:
@@ -362,6 +484,21 @@ ANALYSIS_TOOL_DEFINITIONS = [
             "path_prefix": _PREFIX_PARAM,
             "limit": {"type": "integer", "description": "Max rows.",
                       "default": 40, "minimum": 1, "maximum": 200},
+        }, "required": []},
+    }},
+    {"type": "function", "function": {
+        "name": "list_thin_pages",
+        "description": ("List the pages that most need expanding, best first: pages "
+                        "shorter than this vault's typical page (typical_chars), "
+                        "including empty ones (chars 0) and ones nothing links to yet. "
+                        "The further short of typical, the higher; pages other pages "
+                        "link to (inbound_links) rank higher still. Hub pages that are "
+                        "mostly a list of links are left out - they are short by "
+                        "design. Pages of any age are included."),
+        "parameters": {"type": "object", "properties": {
+            "path_prefix": _PREFIX_PARAM,
+            "limit": {"type": "integer", "description": "Max rows.",
+                      "default": 20, "minimum": 1, "maximum": 100},
         }, "required": []},
     }},
     {"type": "function", "function": {

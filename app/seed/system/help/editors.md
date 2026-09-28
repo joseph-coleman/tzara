@@ -12,7 +12,10 @@ GenerateMetadata: false
     * [jupyter](jupyter.md) - Jupyter integration details and examples.
     * [agents](agents.md) - Creating agents and how they work
     * **editors** - Custom “/” menu commands that transform text as you edit
-
+    * [ocr](ocr.md) - Converting PDFs, handwritten notes and office documents into pages.
+    * [architecture](architecture.md) - What runs where, and why it matters to you.
+    * [demonstrations](demo.md) - Example pages demonstrating different features.
+  
 # What are editor tools?
 
 > "Agent is to Agentic as Editor is to Editoric."

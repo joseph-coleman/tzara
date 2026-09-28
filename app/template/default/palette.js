@@ -28,6 +28,11 @@
    uses, filtered the same way: notes and canvases only, agent run logs only
    once the query names their folder.
 
+   window.TzaraPalette.pickPage({onPick, accept, placeholder}) opens the same
+   list as a PICKER: this vault's files that accept(path) allows (default:
+   pages), no prefixes, no create/search rows, and the chosen path goes to
+   onPick(path) instead of being opened. The editor's side pane uses it.
+
    Mod is Cmd on macOS and Ctrl elsewhere. Mod-P works inside the markdown
    editor too; Mod-E does not act while typing anywhere, so the editor keeps it
    for inline code. The pure helpers are top-level named functions so
@@ -131,13 +136,13 @@ function logsWanted(query, logFolders) {
 }
 
 // /api/link-targets rows matching `query`, best first (alphabetical when the
-// query is empty), at most `limit`.
-function rankPages(rows, query, limit) {
+// query is empty), at most `limit`; `accept(path)` picks which files count.
+function rankPages(rows, query, limit, accept = isPage) {
   const logFolders = new Set(rows.filter((r) => r.group === "log").map((r) => logFolder(r.path)));
   const wantLogs = logsWanted(query, logFolders);
   const ranked = [];
   for (const row of rows) {
-    if (!isPage(row.path) || (row.group === "log" && !wantLogs)) continue;
+    if (!accept(row.path) || (row.group === "log" && !wantLogs)) continue;
     const label = row.path.replace(/\.md$/i, "");
     const match = fuzzyScore(query, label);
     if (match) {
@@ -210,10 +215,11 @@ function shortcutLabel(key, mac) {
 
   const targetCache = new Map();   // vault -> {at, rows}
   let vaults = null;
-  let dialog = null, input = null, list = null;
+  let dialog = null, input = null, list = null, hint = null;
   let items = [];
   let active = 0;
   let renderSeq = 0;
+  let picker = null;   // {onPick, accept} while open as a picker (pickPage)
 
   function isMod(event) {
     return isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -269,6 +275,13 @@ function shortcutLabel(key, mac) {
   }
 
   async function buildRows(p) {
+    if (picker) {
+      const rows = rankPages(await loadTargets(currentVault), p.query, MAX_ROWS, picker.accept)
+        .map((r) => ({ label: r.label, marks: r.marks, dir: r.label.lastIndexOf("/") + 1,
+                       pick: r.path }));
+      return rows.length ? rows : [{ label: "No matching files", muted: true }];
+    }
+
     if (p.mode === "commands") {
       const rows = [];
       for (const c of commands()) {
@@ -322,7 +335,8 @@ function shortcutLabel(key, mac) {
     const seq = ++renderSeq;
     let rows;
     try {
-      rows = await buildRows(parseInput(input.value));
+      rows = await buildRows(picker ? { mode: "pages", vault: null, query: input.value.trim() }
+                                    : parseInput(input.value));
     } catch (e) {
       console.warn("palette:", e);
       rows = [{ label: "Couldn't load: " + e.message, muted: true }];
@@ -397,6 +411,12 @@ function shortcutLabel(key, mac) {
   }
 
   function activate(item, newTab) {
+    if (picker && item.pick) {
+      const onPick = picker.onPick;
+      dialog.close();
+      onPick(item.pick);
+      return;
+    }
     if (item.fill !== undefined) {
       input.value = item.fill;
       input.focus();
@@ -433,7 +453,6 @@ function shortcutLabel(key, mac) {
   }
 
   function build() {
-    const mod = isMac ? "Cmd" : "Ctrl";
     dialog = document.createElement("dialog");
     dialog.className = "palette";
     dialog.setAttribute("aria-label", "Go to page or command");
@@ -442,7 +461,6 @@ function shortcutLabel(key, mac) {
     input = document.createElement("input");
     input.className = "palette-input";
     input.type = "text";
-    input.placeholder = "Go to a page…   > commands   @ vaults";
     input.spellcheck = false;
     input.autocomplete = "off";
     input.setAttribute("role", "combobox");
@@ -453,10 +471,8 @@ function shortcutLabel(key, mac) {
     list.className = "palette-list";
     list.id = "palette-list";
     list.setAttribute("role", "listbox");
-    const hint = document.createElement("div");
+    hint = document.createElement("div");
     hint.className = "palette-hint";
-    hint.textContent = "↑↓ select · Enter open · " + mod
-                       + "+Enter new tab · Tab pick vault · Esc close";
     body.append(input, list, hint);
     dialog.append(body);
     document.body.append(dialog);
@@ -464,6 +480,25 @@ function shortcutLabel(key, mac) {
     input.addEventListener("keydown", onInputKey);
     // A click that lands on the dialog itself (not its body) is the backdrop.
     dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
+    // `close` fires a task later: a picker reopened in the meantime is still open.
+    dialog.addEventListener("close", () => { if (!dialog.open) picker = null; });
+  }
+
+  // Open empty, as the palette or (with `pick`) as a picker.
+  function openAs(pick) {
+    const mod = isMac ? "Cmd" : "Ctrl";
+    picker = pick;
+    input.placeholder = pick ? pick.placeholder || "Choose a file…"
+                             : "Go to a page…   > commands   @ vaults";
+    hint.textContent = pick ? "↑↓ select · Enter choose · Esc close"
+                            : "↑↓ select · Enter open · " + mod
+                              + "+Enter new tab · Tab pick vault · Esc close";
+    input.value = "";
+    items = [];
+    list.replaceChildren();
+    dialog.showModal();   // top layer, focus trap, Esc, focus restored on close
+    input.focus();
+    refresh();
   }
 
   function toggle() {
@@ -472,13 +507,16 @@ function shortcutLabel(key, mac) {
       dialog.close();
       return;
     }
-    input.value = "";
-    items = [];
-    list.replaceChildren();
-    dialog.showModal();   // top layer, focus trap, Esc, focus restored on close
-    input.focus();
-    refresh();
+    openAs(null);
   }
+
+  window.TzaraPalette = {
+    pickPage({ onPick, accept = isPage, placeholder } = {}) {
+      if (!dialog) build();
+      if (dialog.open) dialog.close();
+      openAs({ onPick, accept, placeholder });
+    },
+  };
 
   // Capture phase, so Mod-P reaches the palette before CodeMirror sees it.
   window.addEventListener("keydown", (event) => {

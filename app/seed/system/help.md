@@ -21,6 +21,9 @@ extend them, or delete the ones you don't need.
 * [jupyter](help/jupyter.md) - Jupyter integration details and examples.
 * [agents](help/agents.md) - Creating agents and how they work
 * [editors](help/editors.md) - Custom "/" menu commands that transform text as you edit
+* [ocr](help/ocr.md) - Converting PDFs, handwritten notes and office documents into pages.
+* [architecture](help/architecture.md) - What runs where, and why it matters to you.
+* [demonstrations](help/demo.md) - Example pages demonstrating different features.
 
 > [!caution]
 > Agent subsystem (**OFF by default** - opt in once you understand it) 
@@ -34,7 +37,7 @@ extend them, or delete the ones you don't need.
 > 
 > **`CHAT_ENABLE_RUN_PYTHON=false`**
 
-## Example agents
+## Example Agents
 
 The system vault also ships a couple of small example agents under the `agents/` directory.  Click "Help" and then [Index](/index/{{vault}}/) to see everything. 
 
@@ -61,5 +64,7 @@ The system vault also ships a couple of small example editors in the `editors/` 
 
 ## Architecture
 
-![[architecture.canvas]]
+What runs where, and what that means for backups, outside edits, and code on your pages: see [architecture](help/architecture.md).
+
+![[architecture.canvas|600]]
 

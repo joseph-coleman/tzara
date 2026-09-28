@@ -90,7 +90,7 @@ def vector_search(
         cur.execute(
             """
             SELECT c.chunk_id, c.doc_id, c.chunk_index, c.chunk_type,
-                   c.header_path, c.content, c.context_content,
+                   c.header_path, c.page_start, c.page_end, c.content, c.context_content,
                    d.title AS doc_title,
                    c.embedding <=> %(vec)s::vector AS distance
             FROM chunks c
@@ -128,7 +128,7 @@ def fts_search(
         cur.execute(
             """
             SELECT c.chunk_id, c.doc_id, c.chunk_index, c.chunk_type,
-                   c.header_path, c.content, c.context_content,
+                   c.header_path, c.page_start, c.page_end, c.content, c.context_content,
                    d.title AS doc_title,
                    ts_rank(c.search_vector, websearch_to_tsquery('english', %(query)s)) AS fts_score
             FROM chunks c
@@ -184,7 +184,7 @@ def hybrid_search(
             """
             WITH vector_hits AS (
                 SELECT c.chunk_id, c.doc_id, c.chunk_index, c.chunk_type,
-                       c.header_path, c.content, c.context_content,
+                       c.header_path, c.page_start, c.page_end, c.content, c.context_content,
                        c.embedding <=> %(vec)s::vector AS vector_distance,
                        ROW_NUMBER() OVER (ORDER BY c.embedding <=> %(vec)s::vector) AS v_rank
                 FROM chunks c
@@ -195,7 +195,7 @@ def hybrid_search(
             ),
             fts_hits AS (
                 SELECT c.chunk_id, c.doc_id, c.chunk_index, c.chunk_type,
-                       c.header_path, c.content, c.context_content,
+                       c.header_path, c.page_start, c.page_end, c.content, c.context_content,
                        ts_rank(c.search_vector, websearch_to_tsquery('english', %(query)s)) AS fts_score,
                        ROW_NUMBER() OVER (
                            ORDER BY ts_rank(c.search_vector, websearch_to_tsquery('english', %(query)s)) DESC
@@ -212,6 +212,8 @@ def hybrid_search(
                 COALESCE(v.chunk_index, f.chunk_index) AS chunk_index,
                 COALESCE(v.chunk_type, f.chunk_type) AS chunk_type,
                 COALESCE(v.header_path, f.header_path) AS header_path,
+                COALESCE(v.page_start, f.page_start) AS page_start,
+                COALESCE(v.page_end, f.page_end) AS page_end,
                 COALESCE(v.content, f.content) AS content,
                 COALESCE(v.context_content, f.context_content) AS context_content,
                 v.vector_distance,
@@ -458,7 +460,7 @@ def _fetch_neighbor_chunks(
     cur.execute(
         """
         SELECT c.chunk_id, c.doc_id, c.chunk_index, c.chunk_type,
-               c.header_path, c.content, c.context_content,
+               c.header_path, c.page_start, c.page_end, c.content, c.context_content,
                d.title AS doc_title,
                c.embedding <=> %(vec)s::vector AS distance
         FROM chunks c

@@ -45,6 +45,7 @@ Prefer to do it by hand? `setup` is just a convenience wrapper - the equivalent 
 cp .env.template .env
 # edit .env - at minimum set a real POSTGRES_PASSWORD (setup generates one for
 # you; by hand you must pick one BEFORE the first `up`, as it can't change later)
+docker compose --profile build build tzarabase   # shared base image; build it first
 docker compose up --build
 ```
 

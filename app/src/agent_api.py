@@ -212,7 +212,6 @@ _EDIT_WRITE_OPS = {"sectionEdit", "sectionInsert", "sectionDelete",
 def _edit_dispatch(op: str, vault: str, data: dict):
     """Run one /edit op. Called inside the run context (see _edit)."""
     from src import agent_capabilities as ac
-    from src import md_sections, write_gate
 
     path = (data.get("path") or "").strip().lstrip("/")
     note = (data.get("note") or "").strip()
@@ -221,15 +220,8 @@ def _edit_dispatch(op: str, vault: str, data: dict):
         return ac.get_outline(vault, path)
 
     if op == "readSection":
-        text = write_gate.read_through(vault, ac._doc_id(path))
-        if text is None:
-            raise ValueError(f"not found: {path}")
-        sections = md_sections.parse_sections(text)
-        section, err = ac._resolve_section(sections, data.get("heading") or "",
-                                           data.get("index"))
-        if err:
-            raise ValueError(err)
-        return md_sections.section_body(text, section)
+        # Full body (human-authored tools window it themselves if they need to).
+        return ac.section_text(vault, path, data.get("heading") or "", data.get("index"))
 
     if op == "sectionEdit":
         return ac.propose_section_edit(

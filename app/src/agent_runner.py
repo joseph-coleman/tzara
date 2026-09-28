@@ -19,11 +19,14 @@ loop translates the yielded events into SSE; a background agent just consumes
 """
 
 import asyncio
+import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from src.compaction import log_history_stats
+from config import CHARS_PER_TOKEN, response_reserve_tokens
+from src.compaction import estimate_tokens, log_history_stats
 
 logger = logging.getLogger("agent_runner")
 
@@ -46,8 +49,107 @@ MAX_STEPS_SENTINEL = "(Reached maximum steps.)"
 # How many times to re-request a single step that ended on a malformed-stream error
 # (Ollama could not parse a tool call) before giving up and surfacing it as a failure.
 MAX_STREAM_ERROR_RETRIES = 2
+# Sent in place of a reply cut off mid-tool-call at the output limit. Re-asking the
+# same step would hit the same limit, so ask for a smaller edit instead.
+OUTPUT_LIMIT_NOTE = ("[Your last reply was cut off at the output length limit before it "
+                     "finished, so it was discarded. Make smaller edits: replace one exact "
+                     "passage at a time, or edit one section at a time, instead of "
+                     "rewriting large blocks.]")
 STREAM_PREFIX_BUFFER_SIZE = 200  # chars to buffer before streaming for garbage detection
 
+
+# ---------------------------------------------------------------------------
+# Tool-result sizing (shared by chat, background agents, editors)
+# ---------------------------------------------------------------------------
+
+# Cap = a fraction of the loaded context window, floored at TOOL_RESULT_MIN_CHARS.
+# A fixed small cap silently hands the model a partial section, which it then
+# treats as the whole thing (an edit drops the tail).
+TOOL_RESULT_MIN_CHARS = 2000
+TOOL_RESULT_CONTEXT_FRACTION = 0.25
+TRUNCATION_MARKER = "[TRUNCATED"
+# Room for a tool's own paging note on top of a full page, so the runner's
+# backstop never cuts off the note naming the continue offset.
+TOOL_NOTE_SLACK = 1000
+
+
+def tool_result_limit(llm_mgr) -> int:
+    """Char cap for a single tool result, scaled to the loaded context window."""
+    context_length = getattr(llm_mgr, "_context_length", None) or 4096
+    return max(TOOL_RESULT_MIN_CHARS,
+               int(context_length * CHARS_PER_TOKEN * TOOL_RESULT_CONTEXT_FRACTION))
+
+
+def window_tool_text(text: str, limit: int, offset: int | None = None,
+                     pageable: bool = False) -> str:
+    """`text[offset:offset+limit]`, plus an explicit note whenever the view is partial.
+
+    `pageable` tools accept an `offset` argument, so the note names the exact call
+    that continues; other tools can only say the rest was not shown.
+    """
+    n = len(text)
+    start = max(0, offset or 0)
+    if n and start >= n:
+        return f"(offset {start} is past the end; the text has {n} characters)"
+    end = min(n, start + limit)
+    if start == 0 and end == n:
+        return text
+    note = f"{TRUNCATION_MARKER}: showing characters {start}-{end} of {n}."
+    if end < n:
+        note += (f" Call again with offset={end} to read the next part." if pageable
+                 else " The remainder was NOT shown to you.")
+    note += " Do not rewrite, edit, or compute over this text as if it were complete.]"
+    return text[start:end] + "\n\n" + note
+
+
+def truncate_tool_result(text: str, llm_mgr=None, offset: int | None = None,
+                         pageable: bool = False) -> str:
+    """Window a tool result to the context-scaled limit (see window_tool_text)."""
+    return window_tool_text(text, tool_result_limit(llm_mgr), offset, pageable)
+
+
+def fit_to_context(text: str, room_chars: int | None) -> str:
+    """Cut a tool result to the context room left in THIS turn. Compaction only runs
+    between turns, so several large results in one tool loop could otherwise overflow
+    the window mid-turn (which the server resolves by silently dropping the FRONT)."""
+    if room_chars is None or len(text) <= room_chars:
+        return text
+    keep = max(0, room_chars - 400)   # leave room for the note itself
+    return (text[:keep] + f"\n\n{TRUNCATION_MARKER}: the context window is nearly full; "
+            f"showing {keep} of {len(text)} characters. Answer with what you have, or "
+            f"tell the user to continue in a new message.]")
+
+
+# Measured prompt size at or above this share of the window means the server most
+# likely truncated the request (Ollama drops the FRONT: system prompt, document).
+OVERFLOW_FRACTION = 0.98
+
+
+def estimate_request_tokens(messages: list, system_prompt: str, tool_defs: list) -> int:
+    """Estimated prompt tokens for one request, tool schemas included."""
+    schema_chars = len(json.dumps(tool_defs)) if tool_defs else 0
+    return (estimate_tokens(messages)
+            + int((len(system_prompt or "") + schema_chars) / CHARS_PER_TOKEN))
+
+
+def usage_event(step: int, chunk, estimated: int, context_length: int | None,
+                llm_ms: int | None = None) -> dict:
+    """Structured `usage` event: server-measured tokens vs the estimate, plus timing
+    (wall-clock always; the server's prompt/generation breakdown when reported)."""
+    prompt = getattr(chunk, "prompt_tokens", None)
+    return {
+        "type": "usage",
+        "step": step,
+        "prompt_tokens": prompt,
+        "completion_tokens": getattr(chunk, "completion_tokens", None),
+        "finish_reason": getattr(chunk, "finish_reason", None),
+        "estimated_tokens": estimated,
+        "context_length": context_length,
+        "overflow": bool(prompt and context_length
+                         and prompt >= OVERFLOW_FRACTION * context_length),
+        "llm_ms": llm_ms,
+        "timings": getattr(chunk, "timings", None),
+    }
 
 # ---------------------------------------------------------------------------
 # Stream prefix filter
@@ -141,6 +243,8 @@ class AgentRunResult:
     stream_error: str | None = None       # last unrecovered malformed-stream error, if the run ended on one
     pending_approval: dict | None = None  # {"name": str, "args": dict} when a gated tool was hit
     activity_log: list = field(default_factory=list)
+    last_usage: dict = field(default_factory=dict)  # measured accounting of the latest step
+    output_truncated: bool = False        # final text was cut off at the output limit
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +284,19 @@ async def run_agent_loop(
     ``result``.
     """
     result = AgentRunResult()
+    measured = None
+    length_notes = 0
+
+    def _room_chars(msgs: list, measured_pair) -> int | None:
+        """Chars left before the next request reaches ctx - reply reserve. Uses the
+        server-measured size of the last request when known, plus the estimated
+        growth since; pure estimate otherwise."""
+        ctx = getattr(llm_mgr, "_context_length", None)
+        if not ctx:
+            return None
+        est_now = estimate_request_tokens(msgs, system_prompt, tool_defs)
+        used = (measured_pair[0] + est_now - measured_pair[1]) if measured_pair else est_now
+        return max(0, int((ctx - response_reserve_tokens(ctx) - used) * CHARS_PER_TOKEN))
 
     # Per-RUN yield budget: see the yield block below for why this must not live
     # inside the loop. `announced_pause` keeps the status message to once per run
@@ -230,6 +347,7 @@ async def run_agent_loop(
         # mid-stream network error also lands here) is retried in this INNER loop, so
         # a retry is the same step re-asked and does NOT consume the outer step budget.
         # Bounded so a model that reliably emits garbage can't spin forever.
+        step_t0 = time.monotonic()      # whole step, retries included
         stream_attempt = 0
         while True:
             prefix_filter = StreamPrefixFilter(markers=stream_markers)
@@ -237,6 +355,7 @@ async def run_agent_loop(
             final_tool_calls = None
             any_tokens_streamed = False
             stream_error = None
+            final_chunk = None
 
             # Optional per-call gate: held only for the duration of THIS LLM stream
             # (released before tool execution), so a background caller interleaves
@@ -255,6 +374,7 @@ async def run_agent_loop(
                         accumulated_text += chunk.token
                         if chunk.done:
                             final_tool_calls = chunk.tool_calls
+                            final_chunk = chunk
                             stream_error = chunk.error
                             for t in prefix_filter.flush_remaining():
                                 yield {"type": "token", "text": t}
@@ -280,7 +400,8 @@ async def run_agent_loop(
             # Retry only when the stream ended abnormally AND left nothing usable; a
             # stream_error that still carried tool_calls is trusted as-is. Re-sending
             # the identical request usually succeeds because sampling is nondeterministic.
-            if stream_error is not None and not final_tool_calls:
+            cut_at_limit = getattr(final_chunk, "finish_reason", None) == "length"
+            if stream_error is not None and not final_tool_calls and not cut_at_limit:
                 stream_attempt += 1
                 if stream_attempt <= MAX_STREAM_ERROR_RETRIES:
                     logger.warning(
@@ -296,6 +417,26 @@ async def run_agent_loop(
         text_content = accumulated_text
         tool_calls = final_tool_calls
 
+        # Measured vs estimated request size for this step (None fields when the
+        # server does not report usage).
+        context_length = getattr(llm_mgr, "_context_length", None)
+        usage = usage_event(iteration + 1, final_chunk,
+                            estimate_request_tokens(messages, system_prompt, tool_defs),
+                            context_length,
+                            int((time.monotonic() - step_t0) * 1000))
+        result.last_usage = usage
+        # (measured, estimated) for this request: corrects later in-turn estimates.
+        measured = ((usage["prompt_tokens"], usage["estimated_tokens"])
+                    if usage["prompt_tokens"] else None)
+        if usage["prompt_tokens"]:
+            logger.info("%susage step %d: prompt %s (est %d, ratio %.2f) of ctx %s, finish=%s%s",
+                        log_label, usage["step"], usage["prompt_tokens"],
+                        usage["estimated_tokens"],
+                        usage["estimated_tokens"] / usage["prompt_tokens"],
+                        context_length, usage["finish_reason"],
+                        " OVERFLOW" if usage["overflow"] else "")
+        yield usage
+
         # Validate structured tool call names against allowed set
         if tool_calls:
             valid = [tc for tc in tool_calls if _tool_call_name(tc) in tool_names]
@@ -308,6 +449,21 @@ async def run_agent_loop(
         parsed_from_text = None
         if not tool_calls and text_content and parse_tool_call_from_text is not None:
             parsed_from_text = parse_tool_call_from_text(text_content, tool_names)
+
+        if not tool_calls and not parsed_from_text and cut_at_limit:
+            if stream_error is not None and length_notes < 1:
+                # A tool call cut off mid-arguments: discard it and ask for a smaller
+                # edit (once; a second cut in a row falls through to the failure below).
+                length_notes += 1
+                if any_tokens_streamed:
+                    yield {"type": "retract"}
+                narration = "Reply hit the output length limit; asked for smaller edits"
+                yield {"type": "activity", "text": narration}
+                result.activity_log.append(narration)
+                messages.append({"role": "user", "content": OUTPUT_LIMIT_NOTE})
+                continue
+            if stream_error is None:
+                result.output_truncated = True   # a text answer cut short
 
         if not tool_calls and not parsed_from_text:
             if stream_error is not None:
@@ -370,7 +526,8 @@ async def run_agent_loop(
                         "content": "Not executed - pending approval of the proposed code.",
                     })
                 narration = approval_narration(func_name, func_args)
-                yield {"type": "activity", "text": narration}
+                yield {"type": "activity", "text": narration,
+                       "detail": {"tool": func_name, "args": func_args}}
                 result.activity_log.append(narration)
                 approval_hit = True
                 break
@@ -384,6 +541,7 @@ async def run_agent_loop(
             async def emit_status(text):
                 await status_queue.put(text)
 
+            tool_t0 = time.monotonic()
             tool_task = asyncio.create_task(execute_tool(func_name, func_args, emit_status))
 
             # Drain status events in real-time while tool runs
@@ -395,6 +553,14 @@ async def run_agent_loop(
                     continue
 
             tool_result = await tool_task
+            tool_ms = int((time.monotonic() - tool_t0) * 1000)
+            if not isinstance(tool_result, str):
+                tool_result = str(tool_result)
+            # Backstop for every tool (custom tools included): the per-result cap,
+            # then whatever context room this turn has left.
+            if len(tool_result) > tool_result_limit(llm_mgr) + TOOL_NOTE_SLACK:
+                tool_result = truncate_tool_result(tool_result, llm_mgr)
+            tool_result = fit_to_context(tool_result, _room_chars(messages, measured))
 
             # Drain any remaining status events
             while not status_queue.empty():
@@ -405,7 +571,10 @@ async def run_agent_loop(
             if "not found" in tool_result:
                 for verb in ("Edited", "Read", "Deleted"):
                     narration = narration.replace(verb, f"Failed to {verb.lower()}")
-            yield {"type": "activity", "text": narration}
+            # detail = exactly what the model sent and got back, for trace views.
+            yield {"type": "activity", "text": narration,
+                   "detail": {"tool": func_name, "args": func_args,
+                              "result": tool_result, "ms": tool_ms}}
             result.activity_log.append(narration)
 
             # Append tool result with tool_name for multi-turn

@@ -174,6 +174,111 @@ def strip_comment_blocks(body: str) -> str:
     return "\n".join(line for n, line in enumerate(lines) if n not in skip)
 
 
+_LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]")
+_DEFINITION_RE = re.compile(r"^:[ \t]")
+_HTML_OPEN_RE = re.compile(r"^<([A-Za-z][A-Za-z0-9-]*)(?=[\s>/])|^<!--")
+# python-markdown's block-level elements: only these open a raw HTML block.
+_HTML_BLOCK_TAGS = frozenset("""
+    address article aside blockquote body canvas center colgroup dd details div dl
+    dt fieldset figcaption figure footer form group h1 h2 h3 h4 h5 h6 header hgroup
+    hr html iframe legend li main map math menu nav noscript object ol option output
+    p pre progress script section style summary table tbody td textarea tfoot th
+    thead tr ul video
+""".split())
+
+
+def _region_close(lines: list[str], i: int) -> int | None:
+    """Last line of the `$$`/`\\[` math block or multi-line raw HTML block that
+    line `i` opens, or None: not an opener, or one never closed (which is then
+    not a block, as with fence_line_indices)."""
+    line = lines[i]
+    if re.match(MATH_BLOCK_DOLLAR_LINE_RE, line):
+        closes = lambda s: re.match(MATH_BLOCK_DOLLAR_LINE_RE, s)   # noqa: E731
+    elif line.strip() == "\\[":
+        closes = lambda s: s.strip() == "\\]"   # noqa: E731
+    else:
+        m = _HTML_OPEN_RE.match(line)
+        if not m or (m.group(1) and m.group(1).lower() not in _HTML_BLOCK_TAGS):
+            return None
+        end = "-->" if m.group(1) is None else f"</{m.group(1).lower()}"
+        if end in line[m.end():].lower():
+            return None
+        closes = lambda s: end in s.lower()   # noqa: E731
+    return next((k for k in range(i + 1, len(lines)) if closes(lines[k])), None)
+
+
+def block_start_lines(document: str) -> list[int]:
+    """0-based indices of the lines where a block starts that an HTML block may
+    precede, with a blank line between, without changing how the page parses.
+
+    A candidate follows a blank line and lies outside the frontmatter, a code
+    fence, a `%%` comment, a `$$`/`\\[` math block and a multi-line raw HTML
+    block (their opening line still counts). Excluded, because an element there
+    would split what the renderer reads as one thing: an indented line (list
+    continuation, indented code), a list item while a list is open, a `>` line
+    while a quote is open, and a `: definition` or the next term of an open
+    definition list. Checked against every page of a vault by
+    app/.test/test_source_lines.py.
+
+    The editor's side pane tags the preview's blocks with their source lines at
+    these points (markdown_extensions.mark_source_lines)."""
+    lines = document.split("\n")
+    start = 0
+    if lines and lines[0].rstrip() == "---":
+        close = next((j for j in range(1, len(lines)) if lines[j].rstrip() == "---"), None)
+        if close is not None:
+            start = close + 1
+    fenced = fence_line_indices(lines)
+    commented = comment_line_indices(lines)
+
+    out: list[int] = []
+    prev_blank = True
+    list_open = quote_open = dl_open = False
+    region_end = -1       # last line of the math / raw HTML block we are inside
+    for i in range(start, len(lines)):
+        line = lines[i]
+        # Inside a multi-line region: nothing starts here, and its blank lines
+        # separate nothing.
+        if ((i in fenced and i - 1 in fenced) or (i in commented and i - 1 in commented)
+                or i <= region_end):
+            prev_blank = False
+            continue
+        if not line.strip():
+            prev_blank = True
+            continue
+        at_start, prev_blank = prev_blank, False
+
+        # List and quote state follow every line, since a list can open with
+        # no blank line before it; only a plain line after a blank closes them.
+        if line[0] in " \t":
+            eligible = False
+        elif _LIST_ITEM_RE.match(line):
+            eligible = at_start and not list_open
+            list_open, quote_open, dl_open = True, False, False
+        elif line.startswith(">"):
+            eligible = at_start and not quote_open
+            quote_open, list_open, dl_open = True, False, False
+        elif _DEFINITION_RE.match(line):
+            eligible = False        # a `: definition` belongs to the block before it
+            dl_open = True
+        else:
+            # A term (a line over a `: definition`) continues an open
+            # definition list across the blank line before it.
+            term = i + 1 < len(lines) and bool(_DEFINITION_RE.match(lines[i + 1]))
+            eligible = at_start and not (dl_open and term)
+            if at_start:
+                list_open = quote_open = False
+                dl_open = dl_open and term
+        if eligible:
+            out.append(i)
+        # Regions open mid-paragraph too (`\[` straight after a line of text).
+        if i not in fenced and i not in commented:
+            close = _region_close(lines, i)
+            if close is not None:
+                region_end = close
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
@@ -459,6 +564,26 @@ def replace_section(document: str, section: dict, new_body: str) -> str:
     head = document[:section['content_start']]     # ends with the heading line
     tail = document[section['content_end']:]
     return _end_document(_join(_join(head, new_body.strip()), tail))
+
+
+def replace_text_once(document: str, find: str, replace: str) -> tuple[str, str]:
+    """(new_document, error). Replace ONE exact occurrence of `find`.
+
+    The small-edit primitive: the model emits only the passage that changes, so an
+    edit to a large section is not bounded by the reply length. Exactly-once is
+    required so an ambiguous `find` never edits the wrong place.
+    """
+    if not find:
+        return document, "`find` is empty; give the exact text to replace."
+    count = document.count(find)
+    if count == 0:
+        return document, ("the `find` text was not found. It must match the document "
+                          "exactly, including whitespace and punctuation; read the "
+                          "passage again and copy it.")
+    if count > 1:
+        return document, (f"the `find` text occurs {count} times; include more "
+                          "surrounding text so it matches exactly once.")
+    return document.replace(find, replace, 1), ""
 
 
 def delete_section(document: str, section: dict) -> str:

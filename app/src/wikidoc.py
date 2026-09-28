@@ -38,6 +38,12 @@ from src.frontmatter import (
 )
 from src.vault_registry import vault_default_page, vault_timestamps_enabled
 
+# Every extension some route serves or resolves; anything else after a dot is
+# part of the name (see parse_url_path).
+_KNOWN_FILE_TYPES = frozenset(
+    DOCUMENT_FILE_TYPES + ATTACHMENT_FILE_TYPES + RESERVED_FILE_TYPES
+)
+
 
 class WikiDoc:
     """A wiki document as defined by a URL
@@ -1308,7 +1314,14 @@ class WikiDoc:
             if len(path_split) == 0:
                 path_split = [""]
             file_name_parts = file_name.split(".")
-            if len(file_name_parts) > 1:
+            # A suffix is an extension only if it names a type Tzara knows, so a
+            # page whose NAME has a dot ("1706.03762v7", "v1.2 notes") stays a
+            # bare markdown page URL rather than an unknown file type.
+            if (len(file_name_parts) > 1
+                    and file_name_parts[-1].lower() not in _KNOWN_FILE_TYPES):
+                file_ext = ""
+                file_name_no_ext = file_name
+            elif len(file_name_parts) > 1:
                 if file_name_parts[0]:
                     file_ext = file_name_parts.pop().lower()
                     file_name_no_ext = file_name[: -1 - len(file_ext)]

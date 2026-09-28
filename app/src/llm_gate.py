@@ -69,6 +69,7 @@ _PRIORITY = {
     "embed": 20,            # sub-second
     "metadata": 30,         # single-digit seconds
     "agent": 50,            # tens of seconds per turn
+    "ocr": 50,              # tens of seconds per page
     # agent:memory is the LONGEST single call (169s), so pure SJF would rank it
     # last. It does not, because SJF assumes INDEPENDENT jobs and this one is not:
     # it is the closing step of a run that holds the GLOBAL agent run lock, so

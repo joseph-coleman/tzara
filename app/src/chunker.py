@@ -44,7 +44,7 @@
 #     - [x] `context_content` (breadcrumb-prepended)
 #     - [x] `header_path` (list of header titles)
 #     - [x] `chunk_index` (position in document)
-#     - [x] `chunk_type` ('prose', 'code', 'latex', 'header')
+#     - [x] `chunk_type` ('prose', 'code', 'latex', 'header', 'figure')
 #     - [x] `wikilinks` (list of link targets found in this chunk)
 # - [x] Ignore comments fenced by %%
 # - [x] Setext-style header conversion (=== and --- underlines) to ATX style
@@ -77,7 +77,9 @@ SENTENCE_SPLIT_RE = r'(?<=[.!?])\s+(?=[A-Z])'
 # line scanner strips a latex chunk's own `$$`/`\[` delimiters, so its content
 # reaches the extractors as bare TeX that no math pattern can recognize -- for
 # those the chunk TYPE is the only gate available.
-NON_LINKING_CHUNK_TYPES = frozenset({"code", "latex"})
+# A figure chunk's text is a model-written description of an image, not the
+# author's prose, so it must not create links or tags either.
+NON_LINKING_CHUNK_TYPES = frozenset({"code", "latex", "figure"})
 
 # Embed targets with one of these extensions are classified as "assets" (recorded
 # in asset_refs and rewritten on move) rather than document embeds. Derived from
@@ -566,8 +568,62 @@ def _split_oversized_by_lines(chunk_dict, max_size):
     return splits
 
 
-def chunk(body, title="", max_chunk_size=2000):
-    """Return a """
+def figure_chunk_content(entry: dict, alt: str = "") -> str:
+    """Text of a figure chunk: the document's caption, then the image description.
+    Together they are what an image means in its document - the caption rarely
+    names what the picture shows, the description never says why it is there."""
+    caption = (entry.get("caption") or "").strip() or alt.strip()
+    parts = [caption, (entry.get("description") or "").strip()]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _assign_source_pages(chunks, body):
+    """Give each chunk the source pages its text spans (`page_start`/`page_end`,
+    None on pages with no `<!-- page N -->` markers) and remove the marker lines,
+    so they reach neither the embedder nor a snippet. Pages exist only where
+    markers do, since a marker is also the page's link anchor.
+
+    Runs on the final, size-bounded chunks in document order: a marker applies to
+    the text after it, so the page carries from one chunk into the next and each
+    split piece gets its own range. A figure takes its sidecar `page` - where the
+    source shows it - over its position in the markdown, because LaTeX floats
+    print pages away from where the author placed them. Code chunks keep
+    marker-shaped lines as the code they are."""
+    has_markers = re.search(md_syntax.SOURCE_PAGE_MARKER_RE, body, re.MULTILINE)
+    marker_re = re.compile(md_syntax.SOURCE_PAGE_MARKER_RE)
+    page = None
+    for c in chunks:
+        figure_page = c.pop("figure_page", None)
+        start = end = None
+        if has_markers and c["chunk_type"] != "code":
+            kept, dropped = [], False
+            for line in c["content"].split("\n"):
+                m = marker_re.match(line)
+                if m:
+                    page, dropped = int(m.group(1)), True
+                    continue
+                kept.append(line)
+                if line.strip():
+                    start = page if start is None else start
+                    end = page
+            if dropped:
+                c["content"] = re.sub(r"\n{3,}", "\n\n", "\n".join(kept))
+        if start is None:
+            start = end = page
+        if has_markers and isinstance(figure_page, int):
+            start = end = figure_page
+        c["page_start"], c["page_end"] = start, end
+
+
+def chunk(body, title="", max_chunk_size=2000, figure_lookup=None):
+    """Return a document's chunks.
+
+    `figure_lookup(target) -> dict | None` resolves an image link to its figure
+    record (caption + description, from the ingest sidecar). An image alone on a
+    line whose record has a description becomes a `figure` chunk in place: it
+    carries the section path of where it appears, so the image is a chunk OF the
+    document rather than a detached attachment. Without a lookup, or a record,
+    the line stays ordinary prose."""
 
     # --- Frontmatter extraction ---
     frontmatter = _parse_frontmatter(body)
@@ -737,6 +793,18 @@ def chunk(body, title="", max_chunk_size=2000):
             new_block_needed = True
             continue
 
+        # --- Figure: a described image alone on its line ---
+        im = re.match(md_syntax.STANDALONE_IMAGE_RE, line) if figure_lookup else None
+        if im is not None and figure_lookup is not None:
+            entry = figure_lookup(im.group("target"))
+            if entry and (entry.get("description") or "").strip():
+                make_chunk("figure", asset_refs=[im.group("target")],
+                           figure_page=entry.get("page"))
+                document_chunks[chunk_count]["content"] = figure_chunk_content(
+                    entry, im.group("alt"))
+                new_block_needed = True
+                continue
+
         # --- Regular text ---
         if new_block_needed:
             make_chunk("prose")
@@ -770,6 +838,8 @@ def chunk(body, title="", max_chunk_size=2000):
             final_chunks.extend(_split_oversized_chunk(c, max_chunk_size))
         else:
             final_chunks.extend(_split_oversized_by_lines(c, max_chunk_size))
+
+    _assign_source_pages(final_chunks, body)
 
     # Re-index and add breadcrumb context
     for i, c in enumerate(final_chunks):

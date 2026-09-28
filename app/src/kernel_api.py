@@ -78,7 +78,8 @@ def _op_search(args: dict, vault_id: str) -> list[dict]:
 
     - ``"chunk"``: a sub-document passage from hybrid (vector+FTS/RRF) search,
       possibly pulled in via graph expansion (see `source`). `header_path` is
-      the chunk's heading trail; `snippet` is the chunk text.
+      the chunk's heading trail; `snippet` is the chunk text; `page_start`/
+      `page_end` are the source pages of an ingested document, else None.
     - ``"document"``: a whole-document match against summary embeddings.
       `header_path` is empty; `snippet` is the document summary.
 
@@ -101,6 +102,8 @@ def _op_search(args: dict, vault_id: str) -> list[dict]:
             "doc_id": r.get("doc_id"),
             "title": r.get("doc_title"),
             "header_path": r.get("header_path"),
+            "page_start": r.get("page_start"),
+            "page_end": r.get("page_end"),
             "snippet": (r.get("content") or "")[:500],
             "score": round(float(score), 5),
         })
@@ -114,6 +117,8 @@ def _op_search(args: dict, vault_id: str) -> list[dict]:
             "doc_id": r.get("doc_id"),
             "title": r.get("title"),
             "header_path": None,
+            "page_start": None,
+            "page_end": None,
             "snippet": (r.get("summary") or "")[:500],
             "score": round(similarity, 5),
         })
@@ -350,6 +355,13 @@ def _op_analyze_stale_stubs(args: dict, vault_id: str) -> list[dict]:
         path_prefix=str(args.get("path_prefix") or ""))
 
 
+def _op_analyze_thin_pages(args: dict, vault_id: str) -> list[dict]:
+    from src import vault_analysis
+    return vault_analysis.list_thin_pages(
+        vault_id, limit=_as_int(args.get("limit"), 20),
+        path_prefix=str(args.get("path_prefix") or ""))
+
+
 def _op_analyze_broken_links(args: dict, vault_id: str) -> list[dict]:
     from src import vault_analysis
     return vault_analysis.list_broken_links(
@@ -372,6 +384,7 @@ _OPS = {
     "find_near_duplicates": _op_analyze_near_duplicates,
     "find_missing_links": _op_analyze_missing_links,
     "list_stale_stubs": _op_analyze_stale_stubs,
+    "list_thin_pages": _op_analyze_thin_pages,
     "list_broken_links": _op_analyze_broken_links,
 }
 

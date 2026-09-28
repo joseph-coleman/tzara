@@ -61,12 +61,14 @@ CREATE TABLE IF NOT EXISTS chunks (
     vault_id        TEXT NOT NULL,
     doc_id          TEXT NOT NULL,
     chunk_index     INTEGER NOT NULL,       -- position within document
-    chunk_type      TEXT DEFAULT 'prose',    -- 'prose', 'code', 'latex', 'mixed'
+    chunk_type      TEXT DEFAULT 'prose',    -- 'prose', 'code', 'latex', 'header', 'figure', 'mixed'
     header_path     TEXT[],                  -- breadcrumb array: ['Main Topic', 'Subtopic', 'Sub-subtopic']
     content         TEXT NOT NULL,           -- raw chunk text
     context_content TEXT NOT NULL,           -- breadcrumb-prepended text (used for embedding)
     wikilinks       TEXT[],                  -- wikilinks found in this chunk
-    embedding       vector(768),            -- dense vector (dimension depends on embedding model)
+    page_start      INTEGER,                 -- source pages the chunk spans (<!-- page N --> markers); NULL without them
+    page_end        INTEGER,
+    embedding       vector(768),           -- dense vector (dimension depends on embedding model)
     search_vector   tsvector,               -- full-text search vector
     created_at      TIMESTAMPTZ DEFAULT NOW(),
     FOREIGN KEY (vault_id, doc_id) REFERENCES documents(vault_id, doc_id) ON DELETE CASCADE ON UPDATE CASCADE

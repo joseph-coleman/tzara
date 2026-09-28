@@ -99,6 +99,7 @@
     "hostname": "postgres",
     # only uncomment this if you want to edit DB directly
     #"ports": ["${POSTGRES_PORT:-5432}:5432"], 
+    "ports": ["5431:5432"], 
     "networks": ["tzara-net"],
     "restart": "unless-stopped",
     # TZ is safe here only because every timestamp column is TIMESTAMPTZ: an
@@ -127,6 +128,26 @@
     }
   },
 
+  # Build-only. Owns the shared glibc base carrying CPU PyTorch + Docling, which
+  # tzara-jupyter builds FROM. It is not a running service: the "build" profile
+  # keeps it out of `up`, and `command` exits immediately if it is ever started.
+  #
+  # tzaraserver/tzaraworker stay on Alpine and do NOT use this - PyTorch ships
+  # manylinux (glibc) wheels only, so torch cannot be installed on musl at all.
+  # This is the glibc half of the house.
+  #
+  # Compose does not order builds by image inheritance, so the base must be
+  # built BEFORE the images that derive from it:
+  #   docker compose --profile build build tzarabase
+  #   docker compose build
+  "tzarabase": {
+    "build": { "context": ".", "dockerfile": "Dockerfile.base" },
+    "image": "tzara-base:latest",
+    "profiles": ["build"],
+    "command": ["true"],
+    "restart": "no"
+  },
+
   "jupyterserver": {
     # This service OWNS the build of the shared jupyter image. The explicit
     # "image" tag (instead of the default per-service tzara-<service> name)
@@ -151,23 +172,25 @@
     ],
     "networks": ["tzara-net"],
     #"ports": ["8888:8888"],
-    # Start as root ONLY so the docker-stacks entrypoint can honor GRANT_SUDO:
-    # it writes a passwordless-sudo entry for jovyan, then drops the kernel back
-    # to jovyan (uid 1000) - so cells still run unprivileged and vault artifacts
-    # stay jovyan-owned; only explicit `sudo ...` escalates (e.g. installing git
-    # for git-in-a-cell workflows). Scoped to this interactive service; the
-    # isolated jupyterserver-agent below deliberately does NOT get sudo.
+    # Runs as root. The jovyan drop came from jupyter/base-notebook's start.sh,
+    # which tzara-jupyter no longer builds on - that image is no longer published
+    # to Docker Hub and still ships Ubuntu 22.04. The separation it provided was
+    # also not achieving its stated aim: the vault mounts root-owned 0755, so
+    # jovyan could READ the vault but never write to it, which is why run_python
+    # returns figures as base64 instead of saving them next to the page.
+    #
+    # To restore an unprivileged kernel later, add a user to Dockerfile.base and
+    # make the vault group-writable - both halves are needed, the user alone
+    # reproduces the read-only situation.
     "user": "root",
-    # Route through start.sh (the image's default startup wrapper) instead of
-    # invoking jupyter-server directly. start.sh is what reads GRANT_SUDO and
-    # drops privileges: launched as root it grants jovyan passwordless sudo,
-    # then execs jupyter-server AS jovyan. Calling jupyter-server directly (as
-    # the agent service does) bypasses start.sh entirely, so as root it would
-    # refuse to start ("Running as root is not recommended") and crash-loop.
-    "command": "start.sh jupyter-server --no-browser --ServerApp.token='' --ServerApp.password='' --ServerApp.allow_origin='*' --ServerApp.allow_credentials=true --ServerApp.ip='0.0.0.0' --ServerApp.disable_check_xsrf=True",
+    # Invoke jupyter-server directly, matching jupyterserver-agent. The old
+    # start.sh wrapper belonged to jupyter/base-notebook and does not exist in
+    # tzara-jupyter; leaving the prefix in place crash-loops the service.
+    # --ServerApp.allow_root is required now that this runs as root.
+    "command": "jupyter-server --allow-root --no-browser --ServerApp.token='' --ServerApp.password='' --ServerApp.allow_origin='*' --ServerApp.allow_credentials=true --ServerApp.ip='0.0.0.0' --ServerApp.disable_check_xsrf=True",
     # TZ: a code cell's datetime.now() reports the KERNEL's local time, so
     # without this a jupyter cell prints a time hours off from the page it sits on.
-    "environment": ["PLOTLY_RENDERER=notebook_connected", "GRANT_SUDO=yes", "TZ=${TZ:-UTC}"],
+    "environment": ["PLOTLY_RENDERER=notebook_connected", "TZ=${TZ:-UTC}"],
     "restart": "always"
   },
 
@@ -187,7 +210,7 @@
     "image": "tzara-jupyter:latest",
     "hostname": "jupyter-agent",
     "networks": ["agent-net"],
-    "command": "jupyter-server  --no-browser --ServerApp.token='' --ServerApp.password='' --ServerApp.allow_origin='*' --ServerApp.allow_credentials=true --ServerApp.ip='0.0.0.0' --ServerApp.disable_check_xsrf=True",
+    "command": "jupyter-server  --allow-root  --no-browser --ServerApp.token='' --ServerApp.password='' --ServerApp.allow_origin='*' --ServerApp.allow_credentials=true --ServerApp.ip='0.0.0.0' --ServerApp.disable_check_xsrf=True",
     # Secrets for custom tools: add explicit entries here, substituted from
     # .env at compose time; tool code reads os.environ. Example:
     #   "MY_API_KEY=${MY_API_KEY}",

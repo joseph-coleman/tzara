@@ -17,7 +17,7 @@ from markdown.inlinepatterns import InlineProcessor
 from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
 
-from config import PREVIEW_EMBED_FILE_TYPES
+from config import IMAGE_FILE_TYPES, PREVIEW_EMBED_FILE_TYPES
 from src.md_syntax import (
     EMBED_RE,
     MATH_BLOCK_BRACKET_RE,
@@ -26,12 +26,14 @@ from src.md_syntax import (
     MATH_INLINE_DOLLAR_RE,
     MATH_INLINE_DOUBLEDOLLAR_RE,
     MATH_INLINE_PAREN_RE,
+    SOURCE_PAGE_MARKER_RE,
     STANDALONE_EMBED_RE,
     WIKILINK_INNER_RE,
     math_span_re,
+    source_page_anchor,
 )
 from src.fenced_block import replace_top_level_fences
-from src.md_sections import strip_comment_blocks
+from src.md_sections import block_start_lines, strip_comment_blocks
 
 
 def _no_resolver(target, source_dir):
@@ -431,6 +433,149 @@ class FileEmbedExtension(Extension):
         # relative order is immaterial.
         md.preprocessors.register(
             FileEmbedPreprocessor(md, self.getConfigs()), "file_embed", 26
+        )
+
+
+def source_document(source, current_path, resolve_callback=_no_resolver):
+    """(vault-relative path, ext) of a page's ``Source:`` document when it is one
+    a browser can show by page (a PDF or an image), else None. Shared by the page
+    dividers and the editor's side pane so both open the same file."""
+    if not isinstance(source, str) or "." not in source:
+        return None
+    ext = source.rsplit(".", 1)[-1].lower()
+    if ext != "pdf" and ext not in IMAGE_FILE_TYPES:
+        return None
+    resolved = None
+    if resolve_callback is not _no_resolver:
+        resolved = resolve_callback(source, current_path)
+    return resolved or source.lstrip("/"), ext
+
+
+SOURCE_LINE_CLASS = "tz-src-line"
+_SOURCE_LINE_TOKEN_RE = re.compile(r"^<!--tz-src-line (\d+)-->$", re.MULTILINE)
+
+
+def mark_source_lines(markdown: str) -> str:
+    """`markdown` with a token before each block md_sections.block_start_lines
+    finds, which SourceLinePreprocessor renders as an empty
+    ``<div class="tz-src-line" data-line="N">``, N being the block's 1-based line
+    in `markdown`. The editor's side pane maps each one to the element after it
+    and then removes it (side_pane.js), so it can scroll the preview to the block
+    the cursor is in without rendering again. Where the preprocessor isn't
+    registered a token is an invisible HTML comment."""
+    lines = markdown.split("\n")
+    starts = set(block_start_lines(markdown))
+    out = []
+    for i, line in enumerate(lines):
+        if i in starts:
+            out += [f"<!--tz-src-line {i + 1}-->", ""]
+        out.append(line)
+    return "\n".join(out)
+
+
+class SourceLinePreprocessor(Preprocessor):
+    """mark_source_lines' tokens -> stashed empty divs carrying the line number.
+
+    Stashed, not left as raw HTML: python-markdown's raw-HTML parser loses track
+    of block starts after a stray `<` inside math (`\\(s<t\\)`), and then wraps a
+    literal div in a paragraph."""
+
+    def run(self, lines):
+        text = "\n".join(lines)
+        if "<!--tz-src-line " not in text:
+            return lines
+
+        def repl(m):
+            return self.md.htmlStash.store(
+                f'<div class="{SOURCE_LINE_CLASS}" data-line="{m.group(1)}"></div>')
+
+        return _SOURCE_LINE_TOKEN_RE.sub(repl, text).split("\n")
+
+
+class SourceLineExtension(Extension):
+    def extendMarkdown(self, md):
+        md.registerExtension(self)
+        # Priority 27: after the `%%` comment strip (28), before the page
+        # dividers (26) and raw-HTML stashing (20) would claim the comment.
+        md.preprocessors.register(SourceLinePreprocessor(md), "source_line", 27)
+
+
+class SourcePagePreprocessor(Preprocessor):
+    """Render each ``<!-- page N -->`` marker (written by document ingest) as a
+    collapsed divider that expands to page N of the document named by the
+    ``Source:`` frontmatter: the PDF at ``#page=N`` in the browser's own viewer,
+    or the image itself. The viewer carries ``data-src`` rather than ``src`` so
+    nothing loads until the reader opens it (base.html's toggle listener); a
+    100-page transcript must not fetch its PDF 100 times on page view. Each
+    divider's id is ``page-N`` (md_syntax.source_page_anchor), the target page
+    citations link to; base.html opens the divider a URL fragment names.
+
+    Runs after frontmatter (50), which fills ``md.Meta``. With no usable source
+    (a transcluded section has no frontmatter; a hand-written ``source:`` may be
+    a URL) the marker is dropped, i.e. stays invisible as the comment it is.
+    """
+
+    RE = re.compile(SOURCE_PAGE_MARKER_RE, re.MULTILINE)
+
+    def __init__(self, md, config):
+        super().__init__(md)
+        self.vault = config["vault"]
+        self.current_path = config["current_path"]
+        self.resolve_callback = config["resolve_callback"]
+
+    def run(self, lines):
+        text = "\n".join(lines)
+        if not self.RE.search(text):
+            return lines
+        source = source_document(getattr(self.md, "Meta", {}).get("source"),
+                                 self.current_path, self.resolve_callback)
+
+        def repl(m):
+            if source is None:
+                return ""
+            rel, ext = source
+            page = int(m.group(1))
+            href = f"/raw/{self.vault}/{quote(rel, safe='/')}"
+            label = html.escape(f"{rel.split('/')[-1]}, page {page}", quote=True)
+            if ext == "pdf":
+                viewer = (f'<iframe class="source-page-frame" title="{label}" '
+                          f'data-src="{href}#page={page}&amp;view=FitH"></iframe>')
+            else:
+                viewer = (f'<a href="{href}" target="_blank" rel="noopener">'
+                          f'<img class="source-page-image" alt="{label}" '
+                          f'data-src="{href}"></a>')
+            snippet = (
+                f'<details class="source-page" id="{source_page_anchor(page)}">'
+                f'<summary title="Show {label}">'
+                f'<span class="source-page-label">p. {page}</span></summary>'
+                f'{viewer}</details>'
+            )
+            # Blank lines around the stash placeholder keep it a block of its
+            # own even when the marker abuts a paragraph.
+            return "\n" + self.md.htmlStash.store(snippet) + "\n"
+
+        return self.RE.sub(repl, text).split("\n")
+
+
+class SourcePageExtension(Extension):
+    def __init__(self, **kwargs):
+        self.config = {
+            "vault": ["main", "Vault id for building /raw URLs"],
+            "current_path": ["", "Source doc path, for proximity tie-breaks"],
+            "resolve_callback": [
+                _no_resolver,
+                "Obsidian-style resolver (target, source_dir) -> vault-rel path|None",
+            ],
+        }
+        super().__init__(**kwargs)
+
+    def extendMarkdown(self, md):
+        md.registerExtension(self)
+        # Priority 26: alongside the whole-line embeds, after frontmatter (50)
+        # and the `%%` comment strip (28), before raw-HTML stashing (20) would
+        # claim the comment.
+        md.preprocessors.register(
+            SourcePagePreprocessor(md, self.getConfigs()), "source_page", 26
         )
 
 
@@ -1055,7 +1200,7 @@ class ObsidianCalloutTreeProcessor(Treeprocessor):
         it checks if it needs to be converted/split into callouts.
         """
         # Iterate over a copy of the list because we might modify the parent's children
-        for i, child in enumerate(list(parent)):
+        for child in list(parent):
             if child.tag == "blockquote":
                 # Attempt to split the blockquote into a list of elements
                 # (Callouts and/or regular Blockquotes)
@@ -1071,7 +1216,9 @@ class ObsidianCalloutTreeProcessor(Treeprocessor):
                         else:
                             new_elements[-1].tail = child.tail
 
-                    # 2. Replacement: Remove the old blockquote and insert new elements
+                    # 2. Replacement: Remove the old blockquote and insert new elements.
+                    #    Its CURRENT index: an earlier split has shifted the copy's.
+                    i = list(parent).index(child)
                     parent.remove(child)
                     for j, elem in enumerate(new_elements):
                         parent.insert(i + j, elem)

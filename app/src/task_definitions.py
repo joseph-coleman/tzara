@@ -24,7 +24,6 @@ from config import (
     AUTO_GENERATE_SUMMARY,
     CHARS_PER_TOKEN,
     DEFAULT_VAULT,
-    INDEX_DOCUMENT_FRONTMATTER_DEFAULT,
     LLM_KEEP_ALIVE,
     LLM_MODEL,
     LLM_URL,
@@ -233,6 +232,39 @@ async def example_long_task(job_id: str, total_items: int) -> dict:
         await r.close()
 
 #######################################################
+
+
+def ingest_job_id(vault_id: str, src_rel: str) -> str:
+    """Stable per-source id, so a double click cannot run the same file twice."""
+    return f"ingest:{vault_id}:{src_rel}"
+
+
+@broker.task(task_name="ingest_document_task", retry_on_error=False)
+async def ingest_document_task(vault_id: str, src_rel: str, model: str | None = None,
+                               num_ctx: int | None = None) -> dict:
+    """Convert a vault PDF, image or office document into a markdown page beside it
+    (src.doc_ingest). `model` / `num_ctx` carry the web process's OCR model choice
+    (a /manage/models override, or a load window shared with chat); None means the
+    LLM_OCR_* config."""
+    from src import doc_ingest
+
+    job_id = ingest_job_id(vault_id, src_rel)
+    r = get_async_redis()
+
+    async def progress(done: int, total: int, unit: str = "page") -> None:
+        await r.set(f"{PROGRESS_PREFIX}:{job_id}",
+                    json.dumps({"step": f"{unit} {done}/{total}", "percent": done / total}),
+                    ex=RESULT_TTL)
+
+    try:
+        return await doc_ingest.convert_document(vault_id, src_rel, progress=progress,
+                                                 model=model, num_ctx=num_ctx)
+    except Exception as e:
+        print(f"ingest_document_task: {vault_id}/{src_rel} failed: {e}")
+        return {"status": "failed", "source": src_rel, "error": str(e)}
+    finally:
+        await r.close()
+
 
 
 @broker.task(task_name="run_agent_task", retry_on_error=False)
@@ -483,6 +515,62 @@ def _compute_body_char_limit(context_length: int, num_predict: int = 256) -> int
     return int(available * CHARS_PER_TOKEN)
 
 
+def _split_for_map(body: str, limit: int) -> list[str]:
+    """Parts of at most `limit` chars, cut at heading lines, then paragraphs.
+
+    Cuts at EVERY heading, not per top-level section: parsed sections nest (a
+    parent's body includes its subsections), so the direct units between heading
+    lines are what tile the body without overlap. Units are packed greedily.
+    """
+    from src import md_sections
+    cuts = sorted({0, *(md_sections.section_start(body, s)
+                       for s in md_sections.parse_sections(body))} | {len(body)})
+    units = [body[a:b] for a, b in zip(cuts, cuts[1:]) if body[a:b].strip()]
+    pieces: list[str] = []
+    for unit in units:
+        if len(unit) <= limit:
+            pieces.append(unit)
+            continue
+        for para in re.split(r"(?<=\n\n)", unit):          # keep the separators
+            pieces.extend(para[i:i + limit] for i in range(0, len(para), limit))
+    parts: list[str] = []
+    for piece in pieces:
+        if parts and len(parts[-1]) + len(piece) <= limit:
+            parts[-1] += piece
+        else:
+            parts.append(piece)
+    return parts
+
+
+async def _map_reduce_digest(be, body: str, title: str, limit: int,
+                             num_predict: int) -> tuple[str, int]:
+    """(digest, part_count): outline + per-part summaries of a body too long for one
+    prompt, re-summarized until the digest itself fits `limit`."""
+    from src import md_sections
+    from src.llm_gate import get_llm_gate
+    outline = md_sections.build_outline(md_sections.parse_sections(body))
+    text, total_parts = body, 0
+    for _ in range(3):                                  # bounded re-reduction
+        parts = _split_for_map(text, limit)
+        total_parts += len(parts)
+        summaries = []
+        for i, part in enumerate(parts, 1):
+            prompt = (
+                f"Summarize part {i} of {len(parts)} of the document \"{title}\" in 2-4 "
+                "sentences, keeping its key facts, names and terms. Output ONLY the "
+                f"summary.\n\nPart:\n{part}\n\nSummary:"
+            )
+            async with get_llm_gate("metadata:map"):
+                raw = await be.generate(prompt, max_tokens=num_predict)
+            summaries.append(re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL).strip())
+        text = "\n".join(f"{i}. {s}" for i, s in enumerate(summaries, 1) if s)
+        digest = (f"Outline:\n{outline}\n\nSection summaries:\n{text}" if outline
+                  else f"Section summaries:\n{text}")
+        if len(digest) <= limit:
+            return digest, total_parts
+    return digest[:limit], total_parts
+
+
 async def _generate_metadata_impl(
     file_path: str,
     normalized_url_path: str,
@@ -503,8 +591,8 @@ async def _generate_metadata_impl(
         return {"status": "failed", "error": str(e)}
 
     frontmatter = WikiDoc.parse_frontmatter(content)
-    _index_flag = frontmatter.get("index", str(INDEX_DOCUMENT_FRONTMATTER_DEFAULT))
-    if _index_flag.lower() in ("false", "no", "0"):
+    from src.rag_indexer import rag_index_enabled
+    if not rag_index_enabled(frontmatter):
         return {"status": "skipped", "reason": "indexing disabled via frontmatter"}
 
     # GenerateMetadata:false is a promise that nothing rewrites this page's AutoTags
@@ -530,10 +618,28 @@ async def _generate_metadata_impl(
     NUM_PREDICT = 256  # assumed size of typical response
     new_tags = []
     summary = ""
+    map_parts = 0
     be = create_llm_backend(url=llm_url, model=llm_model, keep_alive=keep_alive)
     try:
         context_length = await be.get_context_length()
         body_char_limit = _compute_body_char_limit(context_length, NUM_PREDICT)
+
+        # A body over one prompt's budget is map-reduced (per-part summaries + outline)
+        # so tags and summary reflect the WHOLE document, not just its opening.
+        doc_label = "Document"
+        doc_text = body
+        if len(body) > body_char_limit:
+            title = Path(normalized_url_path).stem
+            try:
+                doc_text, map_parts = await _map_reduce_digest(
+                    be, body, title, body_char_limit, NUM_PREDICT)
+                doc_label = "Document (outline and section summaries of a long document)"
+                print(f"generate_metadata_task: {file_path} is {len(body)} chars (limit "
+                      f"{body_char_limit}); map-reduced over {map_parts} parts")
+            except Exception as e:
+                doc_text = body[:body_char_limit]
+                print(f"generate_metadata_task: map-reduce failed for {file_path} ({e}); "
+                      f"using the first {body_char_limit} chars")
 
         # --- Generate tags ---
         if AUTO_GENERATE_TAGS:
@@ -542,7 +648,7 @@ async def _generate_metadata_impl(
                 "its main topics. Return ONLY a comma-separated list of lowercase keywords. "
                 "Do not include explanations or numbering.\n\n"
                 "Example output: python, machine-learning, tutorial\n\n"
-                f"Document:\n{body[:body_char_limit]}\n\nTags:"
+                f"{doc_label}:\n{doc_text}\n\nTags:"
             )
             try:
                 async with get_llm_gate("metadata:tags"):
@@ -557,11 +663,16 @@ async def _generate_metadata_impl(
                 "Summarize the following document in 1-3 concise sentences. "
                 "Return ONLY the summary, no preamble, no header, no lists. Only 1-3 consise sentences. "
                 "The summary will immediately follow after the document section.\n\n"
-                f"Document:\n{body[:body_char_limit]}\n\nSummary:"
+                f"{doc_label}:\n{doc_text}\n\nSummary:"
             )
             try:
                 async with get_llm_gate("metadata:summary"):
                     raw_summary = (await be.generate(summary_prompt, max_tokens=NUM_PREDICT * 2)).strip()
+                prompt_tokens = (getattr(be, "last_usage", None) or {}).get("prompt_tokens")
+                if prompt_tokens and prompt_tokens >= 0.98 * context_length:
+                    print(f"generate_metadata_task: {file_path} summary prompt measured "
+                          f"{prompt_tokens} tokens of {context_length}; the server likely "
+                          f"truncated it (dense text tokenizes past the char estimate)")
                 summary = re.sub(
                     r"<think>.*?</think>", "", raw_summary, flags=re.DOTALL
                 ).strip()
@@ -570,7 +681,7 @@ async def _generate_metadata_impl(
     finally:
         await be.aclose()
 
-    result = {}
+    result = {"windowed": map_parts} if map_parts else {}
 
     if not new_tags and not summary:
         return {"status": "skipped", "reason": "no metadata generated"}
@@ -695,7 +806,7 @@ async def generate_all_metadata_task(force: bool = False, vault_id: str | None =
     # include_system=False: blessed system-vault files are human-authored and must
     # never receive LLM-generated frontmatter (rag_indexer enforces this too).
     from src.frontmatter import metadata_generation_enabled
-    from src.rag_indexer import enumerate_vault_markdown
+    from src.rag_indexer import enumerate_vault_markdown, rag_index_enabled
     vault_files = enumerate_vault_markdown(vault_id, include_system=False)
     total_files = sum(len(f) for _, _, f in vault_files)
 
@@ -729,8 +840,7 @@ async def generate_all_metadata_task(force: bool = False, vault_id: str | None =
             frontmatter = WikiDoc.parse_frontmatter(content)
 
             # Check index flag
-            index_flag = frontmatter.get("index", str(INDEX_DOCUMENT_FRONTMATTER_DEFAULT))
-            if index_flag.lower() in ("false", "no", "0"):
+            if not rag_index_enabled(frontmatter):
                 skipped += 1
                 continue
 

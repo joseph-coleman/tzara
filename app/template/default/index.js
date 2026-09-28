@@ -116,6 +116,9 @@
     '<button type="button" id="idx-copy-btn" ' +
     'title="Copy the selection (Ctrl-drag does this too)">Copy to…</button>' +
     '<button type="button" id="idx-delete-btn">Delete</button>' +
+    '<button type="button" id="idx-convert-btn" ' +
+    'title="Convert selected PDFs, images and office documents into markdown pages beside them">' +
+    'Convert to page</button>' +
     '<button type="button" id="idx-clear-btn">Clear</button>' +
     '<span class="idx-spacer"></span>' +
     '<span class="idx-root-drop" title="Drop here to move to the wiki root">📂 / (root)</span>' +
@@ -131,6 +134,9 @@
   toolbar.querySelector('#idx-copy-btn').addEventListener('click', () => openPicker('copy'));
   toolbar.querySelector('#idx-delete-btn').addEventListener('click', () =>
     doDelete(selectedPaths())
+  );
+  toolbar.querySelector('#idx-convert-btn').addEventListener('click', () =>
+    doConvert(selectedPaths())
   );
   toolbar.querySelector('#idx-clear-btn').addEventListener('click', () => {
     rows.forEach((li) => (li.__check.checked = false));
@@ -463,6 +469,41 @@
       }
     } catch (err) {
       toast('Delete error: ' + err.message);
+    }
+  }
+
+  // ---- convert execution ---------------------------------------------------
+
+  // Queues background transcription; the pages land later (minutes per document),
+  // so there is nothing to reload yet.
+  async function doConvert(items) {
+    items = (items || []).filter(Boolean);
+    if (!items.length) {
+      toast('Select at least one document first.');
+      return;
+    }
+    try {
+      const res = await fetch('/api/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items, vault: window.WIKI_VAULT }),
+      });
+      const data = await res.json();
+      if (!res.ok || (data.status !== 'ok' && data.status !== 'noop')) {
+        toast('Convert failed: ' + (data.reason || res.status));
+        return;
+      }
+      const queued = data.queued || [];
+      const skipped = data.skipped || [];
+      let msg = queued.length
+        ? `Converting ${queued.length} file(s); pages appear when done.`
+        : 'Nothing to convert.';
+      if (skipped.length) {
+        msg += ` Skipped ${skipped.length} (${skipped[0].path}: ${skipped[0].reason}).`;
+      }
+      toast(msg);
+    } catch (err) {
+      toast('Convert error: ' + err.message);
     }
   }
 

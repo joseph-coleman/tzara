@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import httpx
 import ollama
 
+from config import response_reserve_tokens
+
 logger = logging.getLogger("llm_manager")
 
 EMBEDDING_FAMILIES = {"bert", "nomic-bert"}
@@ -26,6 +28,13 @@ class ChatStreamChunk:
     error: str | None = None      # Set on the final chunk if the stream aborted abnormally
                                   # (e.g. Ollama could not parse a malformed tool call). The
                                   # caller must NOT treat such a turn as a clean stop.
+    # Server-reported accounting, final chunk only; None when the server omits it.
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    finish_reason: str | None = None  # "length" = cut off at the output limit
+    # Server-side breakdown when reported: prompt_n/prompt_ms (tokens actually
+    # processed, i.e. not from cache) and predicted_n/predicted_ms (generation).
+    timings: dict | None = None
 
 
 def _extract_raw_from_tool_call_error(message: str) -> str:
@@ -56,6 +65,30 @@ def _is_embedding_model(model_name: str, families: list[str]) -> bool:
     if "embed" in base_name:
         return True
     return False
+
+
+def _native_usage(resp) -> dict:
+    """Usage fields from a native Ollama response/final chunk, as ChatStreamChunk kwargs."""
+    return {
+        "prompt_tokens": resp.get("prompt_eval_count"),
+        "completion_tokens": resp.get("eval_count"),
+        "finish_reason": resp.get("done_reason"),
+        "timings": _native_timings(resp),
+    }
+
+
+def _native_timings(resp) -> dict | None:
+    """Ollama's nanosecond durations in the llama.cpp `timings` shape the UI reads."""
+    prompt_ns, eval_ns = resp.get("prompt_eval_duration"), resp.get("eval_duration")
+    if prompt_ns is None and eval_ns is None:
+        return None
+    return {
+        "prompt_n": resp.get("prompt_eval_count"),
+        "prompt_ms": (prompt_ns or 0) / 1e6,
+        "predicted_n": resp.get("eval_count"),
+        "predicted_ms": (eval_ns or 0) / 1e6,
+        "load_ms": (resp.get("load_duration") or 0) / 1e6,
+    }
 
 
 class NativeLLMManager:
@@ -90,6 +123,10 @@ class NativeLLMManager:
         self._lock = asyncio.Lock()
         self._capabilities: set[str] | None = None
         self._context_length: int | None = None
+        # Usage of the most recent completed call: {prompt_tokens, completion_tokens,
+        # finish_reason}. Process-wide, so concurrent callers can see each other's;
+        # tool streams carry their own copy on the final ChatStreamChunk instead.
+        self.last_usage: dict = {}
 
     def touch(self):
         """Record a timestamp of user activity (cheap, called on page views)."""
@@ -143,6 +180,7 @@ class NativeLLMManager:
         result = await self.client.generate(
             model=self.model, prompt=prompt, keep_alive=self.keep_alive, options=options,
         )
+        self.last_usage = _native_usage(result)
         return result["response"]
 
     async def aclose(self):
@@ -174,6 +212,8 @@ class NativeLLMManager:
             token = chunk.get("message", {}).get("content", "")
             if token:
                 yield token
+            if chunk.get("done"):
+                self.last_usage = _native_usage(chunk)
 
     async def get_status(self) -> dict:
         """Return status dict for management page."""
@@ -243,6 +283,43 @@ class NativeLLMManager:
                 print(f"NativeLLMManager: failed to unload model {model_name}: {e}")
         if model_name == self.model:
             self._invalidate_ctx()
+
+    async def loaded_state(self, model_name: str) -> tuple[bool, int | None]:
+        """(resident?, loaded context window or None when unknown), from /api/ps."""
+        try:
+            ps = await self.client.ps()
+            for m in ps.get("models", []):
+                if m.get("model", "").startswith(model_name.split(":")[0]):
+                    ctx = m.get("context_length")
+                    return True, ctx if isinstance(ctx, int) and ctx > 0 else None
+            return False, None
+        except Exception as e:
+            print(f"NativeLLMManager: failed to check model status for {model_name}: {e}")
+            return False, None
+
+    async def list_loaded(self) -> list[dict] | None:
+        """Every model resident on the server, Tzara's or not: [{name, ctx, device,
+        size, size_vram}], fields None when unknown. None = the server has no view."""
+        try:
+            ps = await self.client.ps()
+        except Exception as e:
+            print(f"NativeLLMManager: failed to list loaded models: {e}")
+            return None
+        loaded = []
+        for m in ps.get("models", []):
+            ctx = m.get("context_length")
+            loaded.append({
+                "name": m.get("model", ""),
+                "ctx": ctx if isinstance(ctx, int) and ctx > 0 else None,
+                "device": None,
+                "size": m.get("size"),
+                "size_vram": m.get("size_vram"),
+            })
+        return loaded
+
+    async def host_memory(self) -> dict | None:
+        """Host-level {vram_gb, memory_gb} in use, where the server reports it."""
+        return None
 
     async def get_model_info(self, model_name: str) -> dict | None:
         """Return size/vram/expires for a loaded model, or None if not loaded."""
@@ -359,7 +436,7 @@ class NativeLLMManager:
         ctx = self._context_length or 4096
         AVG_TOKENS_PER_MSG = 300
         SYSTEM_PROMPT_RESERVE = 1500
-        response_reserve = max(512, ctx // 8)
+        response_reserve = response_reserve_tokens(ctx)
         available = ctx - SYSTEM_PROMPT_RESERVE - response_reserve
         computed = available // AVG_TOKENS_PER_MSG
         return max(4, min(computed, 200))
@@ -372,7 +449,7 @@ class NativeLLMManager:
         Call only after get_context_length() or _load_capabilities() has been awaited.
         """
         ctx = self._context_length or 4096
-        response_reserve = max(512, ctx // 8)
+        response_reserve = response_reserve_tokens(ctx)
         return max(0, ctx - system_prompt_tokens - response_reserve)
 
     async def chat_stream_with_tools(
@@ -410,10 +487,14 @@ class NativeLLMManager:
                 is_done = chunk.get("done", False)
                 if msg.get("tool_calls"):
                     accumulated_tool_calls.extend(msg["tool_calls"])
+                usage = _native_usage(chunk) if is_done else {}
+                if is_done:
+                    self.last_usage = usage
                 yield ChatStreamChunk(
                     token=token,
                     done=is_done,
                     tool_calls=accumulated_tool_calls if is_done and accumulated_tool_calls else None,
+                    **usage,
                 )
         except ollama.ResponseError as e:
             # Ollama buffers content while it sniffs for a tool call; when the model
@@ -436,10 +517,12 @@ class NativeLLMManager:
                 "digest": progress.get("digest"),
             }
 
-    async def set_model(self, new_model: str):
-        """Switch the active chat model: unload old, update, warm new."""
+    async def set_model(self, new_model: str, unload_old: bool = True):
+        """Switch the active chat model: unload old, update, warm new. `unload_old`
+        False leaves the old model resident, for a caller that knows another role
+        (OCR, a running ingest) still uses it."""
         old_model = self.model
-        if old_model != new_model:
+        if unload_old and old_model != new_model:
             await self.unload_any_model(old_model)
         self.model = new_model
         self._capabilities = None  # reset cached capabilities

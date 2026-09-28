@@ -21,6 +21,7 @@ from pathlib import Path
 
 from config import (
     DEFAULT_VAULT,
+    EMBED_CHUNK_MAX_CHARS,
     EXCLUDED_FOLDERS,
     INDEX_DOCUMENT_FRONTMATTER_DEFAULT,
     LLM_EMBED_MODEL,
@@ -60,6 +61,14 @@ async def _register_and_enqueue(task_func, task_id: str, **kwargs):
 def _get_pg_connection():
     from config import get_pg_connection
     return get_pg_connection()
+
+
+def rag_index_enabled(frontmatter: dict) -> bool:
+    """Whether a page's `Index:` frontmatter lets it into the RAG index (chunks
+    and embeddings); `Index: false` keeps it link-graph only. THE rule - the
+    indexer, the reindex sweeps and the analysis tools all ask here."""
+    flag = frontmatter.get("index", INDEX_DOCUMENT_FRONTMATTER_DEFAULT)
+    return str(flag).lower() not in ("false", "no", "0")
 
 
 def _compute_content_hash(body: str) -> str:
@@ -558,10 +567,10 @@ def _write_to_db(
                 """
                 INSERT INTO chunks
                     (vault_id, doc_id, chunk_index, chunk_type, header_path,
-                     content, context_content, wikilinks,
+                     content, context_content, wikilinks, page_start, page_end,
                      embedding, search_vector)
                 VALUES
-                    (%s, %s, %s, %s, %s, %s, %s, %s,
+                    (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                      %s::vector, to_tsvector('english', %s))
                 """,
                 (
@@ -573,6 +582,8 @@ def _write_to_db(
                     chunk["content"],
                     chunk["context_content"],
                     chunk.get("wikilinks", []),
+                    chunk.get("page_start"),
+                    chunk.get("page_end"),
                     vec_str,
                     chunk["content"],
                 ),
@@ -683,14 +694,16 @@ async def ingest_document(
         logger.info("ingest_document: skipping %s (control/config dotfile)", doc_id)
         return {"status": "skipped", "reason": "dotfile"}
 
-    # Canvas files are JSON, not prose - embedding the raw blob pollutes the index
-    # and (via the watcher) would fire an LLM frontmatter call + a git commit on
-    # every auto-save. Skip entirely; because the watcher only commits when ingest
-    # returns "ok", this also makes the canvas editor's explicit save_version
-    # checkpoints the sole commit source for .canvas files.
-    if file_path.endswith(".canvas"):
-        logger.info("ingest_document: skipping %s (canvas not indexed)", doc_id)
-        return {"status": "skipped", "reason": "canvas file"}
+    # Markdown only, matching the bulk reindex ("**/*.md"). The watcher hands ingest
+    # EVERY created file, and attachments are not prose: a JSON file (a figure
+    # sidecar, a canvas) would be embedded as raw text, given an LLM frontmatter
+    # pass and committed; binaries cannot be read as text at all. Because the
+    # watcher only commits when ingest returns "ok", this also keeps attachments
+    # out of git, and makes the canvas editor's explicit save_version checkpoints
+    # the sole commit source for .canvas files.
+    if not file_path.lower().endswith(".md"):
+        logger.info("ingest_document: skipping %s (not a markdown document)", doc_id)
+        return {"status": "skipped", "reason": "not a markdown document"}
 
     # Check frontmatter:processed dedup key (vault-scoped so same-named docs in
     # different vaults don't suppress each other).
@@ -723,8 +736,7 @@ async def ingest_document(
 
     # Parse frontmatter, decide RAG-indexing vs link-only.
     frontmatter = WikiDoc.parse_frontmatter(content)
-    index_flag = frontmatter.get("index", str(INDEX_DOCUMENT_FRONTMATTER_DEFAULT))
-    rag_enabled = index_flag.lower() not in ("false", "no", "0")
+    rag_enabled = rag_index_enabled(frontmatter)
 
     # Content hash check (applies to both paths).
     body = WikiDoc.strip_frontmatter(content)
@@ -852,10 +864,14 @@ async def embed_document(file_path: str, vault_id: str = DEFAULT_VAULT) -> dict:
     body = WikiDoc.strip_frontmatter(content)
     content_hash = _compute_content_hash(body)
 
-    # Run chunker
+    # Run chunker. Images with a figure-sidecar description become figure chunks
+    # where the page shows them (src.figure_sidecar).
     from src.chunker import chunk as run_chunker
+    from src.figure_sidecar import lookup_for
 
-    chunk_result = await asyncio.to_thread(run_chunker, content, title)
+    chunk_result = await asyncio.to_thread(
+        run_chunker, content, title, max_chunk_size=EMBED_CHUNK_MAX_CHARS,
+        figure_lookup=lookup_for(vault_id, file_path))
     chunks = chunk_result["chunks"]
     fm_tags = chunk_result.get("frontmatter_tags", [])
 

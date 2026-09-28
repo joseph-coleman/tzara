@@ -400,6 +400,7 @@ These are the internal tool names you may list in `capabilities:`. All are vault
 | `find_near_duplicates` | Highly similar but **unlinked** page pairs (merge candidates). | `threshold` (0.5–1.0, def 0.88), `path_prefix`, `limit` (def 30) |
 | `find_missing_links` | Related-but-unlinked page pairs (new-link candidates). | `low` (def 0.62), `high` (def 0.88), `path_prefix`, `limit` (def 40) |
 | `list_stale_stubs` | Short pages whose file hasn't been modified in `stale_days` (likely abandoned), judged by the file's date on this machine. | `stale_days` (def 180), `max_chars` (def 400), `path_prefix`, `limit` (def 40) |
+| `list_thin_pages` | The pages that most need expanding, best first: pages shorter than the vault's typical (median) page, including empty pages and ones nothing links to yet, ranked by how far short they fall times (1 + the number of pages linking to them). Hub pages that are mostly a list of links are left out, as are pages kept out of the index (`Index: false`). There is no age test, so it works on a vault still being written, where `list_stale_stubs` finds nothing. Rows: `doc_id`, `title`, `chars`, `typical_chars`, `inbound_links`. | `path_prefix`, `limit` (1-100, def 20) |
 | `list_broken_links` | Links pointing at a page that isn't there, one row per link: `kind` is `planned` (never created - write it, or drop the link) or `deleted` (the page was removed - fix the linking page). Links to files that exist but aren't indexed, such as canvases and agent output, are not reported. Wikilink syntax quoted in prose looks exactly like a real link, so have the agent read the source page before it proposes a change. | `path_prefix`, `limit` (1-200, def 50) |
 
 ### Retrieval & reading
@@ -411,8 +412,9 @@ These are the internal tool names you may list in `capabilities:`. All are vault
 | `search_wiki` | Hybrid semantic + full-text search across the vault. | `query` (required), `top_k` (1–25, def 8) |
 | `find_related` | Pages related to one page via links, tags, embeddings. | `doc_id` (required), `top_k` (def 10) |
 | `list_documents` | List pages, optionally filtered by folder and/or tag. | `path_prefix`, `tag`, `limit` (1–2000, def 500), `after` |
-| `read_document` | Read a page's markdown (reads *through* the run's staged overlay). | `doc_id` (required), `max_chars` (200–20000, def 8000) |
+| `read_document` | Read a page's markdown (reads *through* the run's staged overlay). A page longer than `max_chars` shows its start and end, and the note names the `offset` that reads the middle. | `doc_id` (required), `max_chars` (200–20000, def 8000), `offset` |
 | `get_outline` | A page's heading tree without its full text. | `doc_id` (required) |
+| `read_section` | One section's body - the way to read a long page part by part. | `doc_id`, `section_heading` (required), `section_index`, `max_chars`, `offset` |
 
 ### Ledgers
 
@@ -437,7 +439,7 @@ Every write funnels through the write gate: in `propose` mode it stages a shadow
 | Name | What it proposes | Key parameters |
 |------|------------------|----------------|
 | `propose_create` | A brand-new page (errors if it already exists). | `doc_id`, `content` (required), `note` |
-| `propose_edit` | Replace an existing page's full content. | `doc_id`, `new_content` (required), `note` |
+| `propose_edit` | Replace an existing page's full content. Refused for pages over 20000 characters, which can't be seen whole in one read. | `doc_id`, `new_content` (required), `note` |
 | `propose_append` | Append a block to the end of an existing page. | `doc_id`, `content` (required), `note` |
 | `propose_delete` | Delete a page. Links to it from other pages stay and become unresolved. | `doc_id` (required), `note` |
 | `propose_move` | Move or rename a page; links to it from other pages are rewritten to follow. | `doc_id`, `new_doc_id` (required), `note` |
@@ -451,6 +453,12 @@ A page takes one kind of proposal per run: once a run has proposed deleting or m
 | `propose_section_edit` | Replace one section's body, keeping its heading. | `doc_id`, `section_heading`, `new_content` (required), `section_index`, `note` |
 | `propose_section_insert` | Add a new section before/after an existing one. | `doc_id`, `heading`, `content` (required), `position`, `reference_section`, `reference_section_index`, `note` |
 | `propose_section_delete` | Remove a section - heading, body, and anything nested under it. | `doc_id`, `section_heading` (required), `section_index`, `note` |
+
+**One passage** *(for small changes, especially in long pages)*
+
+| Name | What it proposes | Key parameters |
+|------|------------------|----------------|
+| `propose_replace_text` | Replace one exact passage. `find` must match the page exactly and occur once; the model writes only what changes. | `doc_id`, `find`, `replace` (required), `note` |
 
 **One link**
 

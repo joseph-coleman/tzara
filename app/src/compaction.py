@@ -15,18 +15,16 @@ ledger byte-intact so it does not re-derive tool calls it already made.
 Live pipeline:
   - Sliding window - drop oldest atomic groups to fit the hard token budget.
 
-Retained but NOT wired into the live path (they mutate already-sent messages,
-which loses information and invalidates the prefix cache). Kept for standalone
-use and as building blocks for a future one-time checkpoint-summary strategy:
-  - Tool result compaction - truncate verbose tool outputs to short summaries
-  - Turn aging - reduce detail in old conversation turns
+Checkpoint summary (select_checkpoint_span / apply_checkpoint) is the one
+remove-and-replace step: the oldest span is folded into a single rolling
+summary message while the kept suffix stays verbatim.
 """
 
 import logging
 from collections import Counter
 from dataclasses import dataclass
 
-from config import CHARS_PER_TOKEN, CHAT_DEBUG_STATS, MIN_MESSAGES
+from config import CHARS_PER_TOKEN, CHAT_DEBUG_STATS, MIN_MESSAGES, response_reserve_tokens
 
 logger = logging.getLogger("compaction")
 
@@ -184,39 +182,6 @@ def log_trim(
     result.log()
 
 
-def log_collapse(
-    messages_collapsed: list[dict],
-    summary_content: str,
-):
-    """Log stats for the post-loop collapse operation."""
-    if not messages_collapsed:
-        return
-    collapsed_count = len(messages_collapsed)
-    tool_msgs = [m for m in messages_collapsed if m.get("role") == "tool"]
-    assistant_msgs = [m for m in messages_collapsed if m.get("role") == "assistant"]
-    tool_call_count = sum(
-        len(m.get("tool_calls", [])) for m in assistant_msgs
-    )
-    tokens_collapsed = estimate_tokens(messages_collapsed)
-    tokens_summary = int(len(summary_content) / CHARS_PER_TOKEN)
-    # List tool names that were called
-    tool_names = []
-    for m in messages_collapsed:
-        if m.get("role") == "tool":
-            tool_names.append(m.get("tool_name", "?"))
-    tools_desc = ", ".join(tool_names[:6])
-    if len(tool_names) > 6:
-        tools_desc += f" (+{len(tool_names) - 6} more)"
-
-    logger.info(
-        "compaction [post_loop_collapse]: %d msgs -> 1 summary "
-        "(tool_calls=%d, tool_results=%d, ~%d tokens -> ~%d tokens). Tools: %s",
-        collapsed_count, tool_call_count, len(tool_msgs),
-        tokens_collapsed, tokens_summary,
-        tools_desc or "(none)",
-    )
-
-
 def log_checkpoint_fold(fold_msgs: list[dict], summary_msg: dict):
     """Dump the folded messages and their replacement summary at INFO.
 
@@ -240,147 +205,7 @@ def log_checkpoint_fold(fold_msgs: list[dict], summary_msg: dict):
 
 
 # ---------------------------------------------------------------------------
-# Strategy 1: Tool Result Compaction (gentle)
-# ---------------------------------------------------------------------------
-
-def compact_tool_result(msg: dict) -> dict:
-    """Compress a single tool result message to a short summary.
-
-    Short results (≤200 chars) pass through unchanged.
-    Long results become: [tool_name: 'preview...' (N chars)]
-    """
-    if msg.get("role") != "tool":
-        return msg
-    content = msg.get("content", "")
-    if len(content) <= 200:
-        return msg
-    
-    logger.info(
-        "compaction debug [pre]: %s ", content
-    )
-    
-    tool_name = msg.get("tool_name", "tool")
-    preview = content[:100].replace('\n', ' ').strip()
-    compacted = f"[{tool_name}: '{preview}...' ({len(content)} chars)]"
-    
-    logger.info(
-        "compaction debug [post]: %s ", compacted
-    )
-    
-    return {**msg, "content": compacted}
-
-
-def apply_tool_result_compaction(
-    messages: list[dict],
-    protect_last_n_tool_results: int = 2,
-) -> tuple[list[dict], CompactionResult | None]:
-    """Compact tool results except the most recent N.
-
-    Returns (new_messages, result_or_None_if_nothing_changed).
-    """
-    tokens_before = estimate_tokens(messages)
-
-    # Find indices of tool-result messages
-    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    if len(tool_indices) <= protect_last_n_tool_results:
-        return messages, None
-
-    # Compact all but the last N tool results
-    to_compact = set(tool_indices[:-protect_last_n_tool_results])
-    new_messages = []
-    compacted_names = []
-    for i, msg in enumerate(messages):
-        if i in to_compact:
-            original_len = len(msg.get("content", ""))
-            compacted = compact_tool_result(msg)
-            if compacted is not msg:
-                compacted_names.append(f"{msg.get('tool_name', '?')}({original_len}c)")
-            new_messages.append(compacted)
-        else:
-            new_messages.append(msg)
-
-    if not compacted_names:
-        return messages, None
-
-    tokens_after = estimate_tokens(new_messages)
-    result = CompactionResult(
-        strategy="tool_result_compaction",
-        messages_before=len(messages),
-        messages_after=len(new_messages),
-        tokens_before=tokens_before,
-        tokens_after=tokens_after,
-        discarded_summary=f"Compacted {len(compacted_names)} tool results: {', '.join(compacted_names[:5])}",
-    )
-    return new_messages, result
-
-
-# ---------------------------------------------------------------------------
-# Strategy 2: Turn Aging (moderate)
-# ---------------------------------------------------------------------------
-
-def apply_turn_aging(
-    messages: list[dict],
-    recent_turn_pairs: int = 3,
-) -> tuple[list[dict], CompactionResult | None]:
-    """Reduce detail in conversation turns older than the most recent N.
-
-    A "turn" starts at each user message and includes all following
-    assistant/tool messages until the next user message.
-
-    In old turns:
-    - Tool results → compacted form (short summary)
-    - Assistant messages with tool_calls → content truncated to 100 chars
-    - User messages → preserved in full
-    """
-    # Identify turn boundaries
-    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    if len(user_indices) <= recent_turn_pairs:
-        return messages, None
-
-    tokens_before = estimate_tokens(messages)
-
-    # Messages before this index are "old"
-    cutoff_user_idx = user_indices[-recent_turn_pairs]
-
-    new_messages = []
-    aged_count = 0
-    for i, msg in enumerate(messages):
-        if i < cutoff_user_idx:
-            if msg.get("role") == "tool":
-                compacted = compact_tool_result(msg)
-                if compacted is not msg:
-                    aged_count += 1
-                new_messages.append(compacted)
-            elif msg.get("role") == "assistant" and msg.get("tool_calls"):
-                content = msg.get("content", "")
-                if len(content) > 100:
-                    new_messages.append({**msg, "content": content[:100] + "..."})
-                    aged_count += 1
-                else:
-                    new_messages.append(msg)
-            else:
-                new_messages.append(msg)
-        else:
-            new_messages.append(msg)
-
-    if aged_count == 0:
-        return messages, None
-
-    tokens_after = estimate_tokens(new_messages)
-    old_turn_count = len(user_indices) - recent_turn_pairs
-    result = CompactionResult(
-        strategy="turn_aging",
-        messages_before=len(messages),
-        messages_after=len(new_messages),
-        tokens_before=tokens_before,
-        tokens_after=tokens_after,
-        discarded_summary=f"Aged {aged_count} messages in {old_turn_count} old turn(s)",
-    )
-    return new_messages, result
-
-
-# ---------------------------------------------------------------------------
-# Strategy 3: Sliding Window + Token Budget (aggressive)
+# Sliding Window + Token Budget
 # ---------------------------------------------------------------------------
 
 def _identify_message_groups(messages: list[dict]) -> list[list[int]]:
@@ -431,7 +256,7 @@ def apply_sliding_window(
     msgs_before = len(messages)
 
     # Calculate token budget for messages
-    response_reserve = max(512, context_length // 8)
+    response_reserve = response_reserve_tokens(context_length)
     budget_tokens = context_length - system_prompt_tokens - response_reserve
 
     groups = _identify_message_groups(messages)

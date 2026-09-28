@@ -28,8 +28,8 @@
     <div class="search-results">
         {% for r in results %}
         <div class="search-result">
-            <h3><a href="/wiki/{{ r.url_path|e }}">{{ r.title|e }}</a></h3>
-            {% if r.header_path %}<small class="search-section">{{ r.header_path|e }}</small>{% endif %}
+            <h3><a href="/wiki/{{ r.url_path|e }}{% if r.anchor %}#{{ r.anchor|e }}{% endif %}">{{ r.title|e }}</a></h3>
+            {% if r.header_path or r.page_label %}<small class="search-section">{{ r.header_path|e }}{% if r.header_path and r.page_label %}, {% endif %}{{ r.page_label|e }}</small>{% endif %}
             {% if r.snippet %}<p class="search-snippet">{{ r.snippet|e }}</p>{% endif %}
             <small class="search-source">
                 {% if r.source == "graph" %}via linked document{% elif r.source == "semantic" %}semantic match{% elif r.source == "fulltext" %}text match ({{ r.match_count }}){% endif %}

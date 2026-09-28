@@ -25,6 +25,8 @@ from src.markdown_extensions import (
     AdmonitionNormalizerExtension,
     ChecklistExtension,
     ObsidianCommentExtension,
+    SourceLineExtension,
+    SourcePageExtension,
 )
 from src.wikidoc import WikiDoc
 
@@ -223,6 +225,12 @@ def _build_wiki_extensions(vault, path, depth, visited):
         FileEmbedExtension(
             vault=vault, current_path=path, resolve_callback=resolve,
         ),
+        # Ingested pages: `<!-- page N -->` expands to page N of `Source:`.
+        SourcePageExtension(
+            vault=vault, current_path=path, resolve_callback=resolve,
+        ),
+        # The side pane's preview: blocks tagged with their source lines.
+        SourceLineExtension(),
         # Markdown include embeds (![[Page]], ![[Page#Heading]], ![[Page#^blk]]):
         # rendered in a framed box via render_markdown_fragment, bounded by
         # depth + visited so nested/cyclic includes terminate.

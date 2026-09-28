@@ -29,7 +29,8 @@ Sources of capabilities:
 The write menu is deliberately SYMMETRIC at both granularities - whole page
 (propose_create/edit/append), one section (propose_section_edit/insert/delete),
 one link (apply_wikilink/remove_wikilink) - and each level can add, change and
-remove. An agent given only add-shaped tools cannot maintain a structure, only
+remove. One passage (propose_replace_text) is the small-edit level: the model
+emits only what changes, so an edit is not bounded by the reply length. An agent given only add-shaped tools cannot maintain a structure, only
 inflate it; that is why the remove halves exist. Sections are addressed and
 spliced via src.md_sections, shared with chat's section tools; every write
 still lands as one whole-file gated_write, so staging and drift detection are
@@ -121,6 +122,35 @@ def _format_rows(name: str, rows: list) -> str:
     return f"{name}: {len(rows)} result(s)\n" + "\n".join(
         json.dumps(r, ensure_ascii=False) for r in rows
     )
+
+
+# Capabilities that act on a page that must already exist. Models often name a page
+# by its bare title, so these resolve `doc_id` vault-wide the way wikilinks do.
+# propose_create is excluded: a new page's name must never land on an existing page
+# elsewhere. Link tools keep their own target semantics (a link may name a planned page).
+_EXISTING_PAGE_CAPS = frozenset({
+    "read_document", "get_outline", "read_section", "find_related",
+    "propose_edit", "propose_append", "propose_replace_text", "propose_delete",
+    "propose_move", "propose_section_edit", "propose_section_insert",
+    "propose_section_delete",
+})
+
+
+def resolve_existing_doc_id(vault_id: str, doc_id: str) -> tuple[str, str]:
+    """(doc_id to use, note for the model). The literal path wins, staged overlay
+    included; otherwise a vault-wide wikilink-style match; unresolvable -> unchanged."""
+    from src import vault_index, write_gate
+    try:
+        rel = _doc_id(doc_id)
+        if write_gate.read_through(vault_id, rel) is not None:
+            return doc_id, ""
+    except Exception:
+        return doc_id, ""
+    resolved = vault_index.resolve(doc_id, "", vault=vault_id)
+    if not resolved or resolved.casefold() == rel.casefold():
+        return doc_id, ""
+    shown = resolved[:-3] if resolved.lower().endswith(".md") else resolved
+    return shown, f"(Resolved '{doc_id}' to '{shown}'.)\n\n"
 
 
 def _doc_id(path: str) -> str:
@@ -295,21 +325,27 @@ READ_DOC_MIN_CHARS = 200
 READ_DOC_MAX_CHARS = 20000
 
 
-def window_text(text: str, max_chars: int = READ_DOC_DEFAULT_CHARS) -> str:
-    """`text` cut to `max_chars`, keeping BOTH ends - see read_document."""
+def window_text(text: str, max_chars: int = READ_DOC_DEFAULT_CHARS,
+                offset: int | None = None) -> str:
+    """`text` cut to `max_chars`. Without `offset`, keeps BOTH ends - see
+    read_document - and names the offset that reads the elided middle; with it,
+    returns that page plus a note naming the next offset."""
+    if offset is not None:
+        from src.agent_runner import window_tool_text
+        return window_tool_text(text, max_chars, offset, pageable=True)
     if len(text) <= max_chars:
         return text
     head = max_chars * 2 // 3          # bias to the top, but guarantee a tail slice
     tail = max_chars - head
     return (text[:head]
-            + f"\n\n…[elided {len(text) - max_chars} of {len(text)} chars from the "
-              f"MIDDLE; re-read with a larger max_chars (up to {READ_DOC_MAX_CHARS}) "
-              f"or call get_outline for structure]…\n\n"
+            + f"\n\n…[elided characters {head}-{len(text) - tail} of {len(text)} from "
+              f"the MIDDLE; read them by calling again with offset={head}]…\n\n"
             + text[-tail:])
 
 
 def read_document(vault_id: str, doc_id: str,
-                  max_chars: int = READ_DOC_DEFAULT_CHARS) -> str:
+                  max_chars: int = READ_DOC_DEFAULT_CHARS,
+                  offset: int | None = None) -> str:
     """Read a document's raw markdown (truncated). Reads THROUGH the run's
     staged overlay (write_gate) so the agent sees its own pending proposals.
 
@@ -317,7 +353,9 @@ def read_document(vault_id: str, doc_id: str,
     report page carries its freshest, highest-signal state at the BOTTOM (an
     agent's "Next run" note, the latest appended section), which head-only
     truncation would silently drop. The elision marker is loud and states the
-    total size so the caller can re-read with a larger max_chars or use
+    total size and the offset that pages through the elided part; `offset`
+    reads any page of the document, so no part of it is unreachable. Also
+    usable: a larger max_chars, or
     get_outline."""
     from src import write_gate
     try:
@@ -327,7 +365,7 @@ def read_document(vault_id: str, doc_id: str,
         return f"(failed to read '{doc_id}': {e})"
     if text is None:
         return f"(document '{doc_id}' not found on disk)"
-    return window_text(text, max_chars)
+    return window_text(text, max_chars, offset)
 
 
 def get_outline(vault_id: str, doc_id: str) -> str:
@@ -342,6 +380,32 @@ def get_outline(vault_id: str, doc_id: str) -> str:
         return f"(document '{doc_id}' not found on disk)"
     outline = md_sections.build_outline(md_sections.parse_sections(text))
     return outline or "(document has no headings)"
+
+
+def section_text(vault_id: str, doc_id: str, section_heading: str,
+                 section_index: int | None = None) -> str:
+    """Full body of one section, read through the run's staged overlay. Raises
+    ValueError naming the available sections when the heading doesn't resolve."""
+    from src import md_sections
+    content, sections = _sections_for(vault_id, _doc_id(doc_id))
+    if content is None:
+        raise ValueError(f"not found: {doc_id}")
+    section, err = _resolve_section(sections, section_heading, section_index)
+    if err:
+        raise ValueError(err)
+    return md_sections.section_body(content, section)
+
+
+def read_section(vault_id: str, doc_id: str, section_heading: str,
+                 section_index: int | None = None,
+                 max_chars: int = READ_DOC_DEFAULT_CHARS,
+                 offset: int | None = None) -> str:
+    """One section's body, windowed like read_document (pageable by offset)."""
+    try:
+        body = section_text(vault_id, doc_id, section_heading, section_index)
+    except ValueError as e:
+        return f"read_section: {e}"
+    return window_text(body, max_chars, offset)
 
 
 # ---------------------------------------------------------------------------
@@ -371,11 +435,34 @@ def propose_edit(vault_id: str, doc_id: str, new_content: str, note: str = "") -
     """Propose replacing a page's full content; errors if the page is missing."""
     from src import write_gate
     rel = _doc_id(doc_id)
-    if write_gate.read_through(vault_id, rel) is None:
+    current = write_gate.read_through(vault_id, rel)
+    if current is None:
         return f"propose_edit: '{rel}' not found - use propose_create for new pages."
+    # A page larger than one read window cannot have been seen whole in a single
+    # read, and regenerating it whole is bounded by the reply length - the shape of
+    # an edit that silently drops the unseen tail. Route to targeted edits instead.
+    if len(current) > READ_DOC_MAX_CHARS:
+        return (f"propose_edit: '{rel}' is {len(current)} characters, larger than one "
+                f"read window ({READ_DOC_MAX_CHARS}); replacing it whole risks dropping "
+                f"text. Use propose_section_edit or propose_replace_text instead.")
     body = new_content.rstrip() + "\n"
     result = _stage(vault_id, rel, body, note or f"edit {rel}")
     return f"propose_edit: {result}"
+
+
+def propose_replace_text(vault_id: str, doc_id: str, find: str, replace: str,
+                         note: str = "") -> str:
+    """Propose replacing ONE exact passage of a page (see md_sections.replace_text_once)."""
+    from src import md_sections, write_gate
+    rel = _doc_id(doc_id)
+    current = write_gate.read_through(vault_id, rel)
+    if current is None:
+        return f"propose_replace_text: '{rel}' not found."
+    body, err = md_sections.replace_text_once(current, find or "", replace or "")
+    if err:
+        return f"propose_replace_text: {err}"
+    result = _stage(vault_id, rel, body, note or f"replace a passage in {rel}")
+    return f"propose_replace_text: {result}"
 
 
 def propose_append(vault_id: str, doc_id: str, content: str, note: str = "") -> str:
@@ -864,6 +951,8 @@ GENERIC_TOOL_DEFINITIONS = [
                           "description": "Size of the read window; larger pages keep head+tail and elide the middle.",
                           "default": READ_DOC_DEFAULT_CHARS,
                           "minimum": READ_DOC_MIN_CHARS, "maximum": READ_DOC_MAX_CHARS},
+            "offset": {"type": "integer", "minimum": 0,
+                       "description": "Character offset to read from, for paging through a long document; the elision note gives the value."},
         }, "required": ["doc_id"]},
     }},
     {"type": "function", "function": {
@@ -872,6 +961,21 @@ GENERIC_TOOL_DEFINITIONS = [
         "parameters": {"type": "object", "properties": {
             "doc_id": {"type": "string", "description": "The document path (doc_id) to outline."},
         }, "required": ["doc_id"]},
+    }},
+    {"type": "function", "function": {
+        "name": "read_section",
+        "description": "Read ONE section's body (heading from get_outline) - the way to read a large page part by part.",
+        "parameters": {"type": "object", "properties": {
+            "doc_id": {"type": "string", "description": "The document path (doc_id)."},
+            "section_heading": {"type": "string", "description": "Heading of the section to read, e.g. 'Overview'. Use '(top)' for the text above the first heading."},
+            "section_index": {"type": "integer", "description": "Outline index from get_outline, to disambiguate when several sections share a heading."},
+            "max_chars": {"type": "integer",
+                          "description": "Size of the read window.",
+                          "default": READ_DOC_DEFAULT_CHARS,
+                          "minimum": READ_DOC_MIN_CHARS, "maximum": READ_DOC_MAX_CHARS},
+            "offset": {"type": "integer", "minimum": 0,
+                       "description": "Character offset within the section, for paging; a truncation note gives the value."},
+        }, "required": ["doc_id", "section_heading"]},
     }},
     {"type": "function", "function": {
         "name": "apply_wikilink",
@@ -902,6 +1006,18 @@ GENERIC_TOOL_DEFINITIONS = [
             "new_content": {"type": "string", "description": "The complete replacement markdown."},
             "note": {"type": "string", "default": "", "description": "Short reviewer-facing reason for the proposal."},
         }, "required": ["doc_id", "new_content"]},
+    }},
+    {"type": "function", "function": {
+        "name": "propose_replace_text",
+        "description": ("Propose replacing ONE exact passage of a page - for small changes, "
+                        "especially in long pages or sections. `find` must match the page "
+                        "exactly and occur exactly once. " + _PROPOSAL_NOTE),
+        "parameters": {"type": "object", "properties": {
+            "doc_id": {"type": "string", "description": "The page to edit."},
+            "find": {"type": "string", "description": "The exact text to replace, copied from the page."},
+            "replace": {"type": "string", "description": "The new text."},
+            "note": {"type": "string", "default": "", "description": "Short reviewer-facing reason for the proposal."},
+        }, "required": ["doc_id", "find", "replace"]},
     }},
     {"type": "function", "function": {
         "name": "propose_append",
@@ -1038,10 +1154,12 @@ _GENERIC_FNS = {
     "list_documents": list_documents,
     "read_document": read_document,
     "get_outline": get_outline,
+    "read_section": read_section,
     "apply_wikilink": apply_wikilink,
     "remove_wikilink": remove_wikilink,
     "propose_create": propose_create,
     "propose_edit": propose_edit,
+    "propose_replace_text": propose_replace_text,
     "propose_append": propose_append,
     "propose_delete": propose_delete,
     "propose_move": propose_move,
@@ -1097,6 +1215,10 @@ async def execute_capability(name: str, args: dict, vault_id: str,
     kwargs, errors = _validate_args(spec["def"], args or {})
     if errors:
         return f"{name}: " + "; ".join(errors)
+    note = ""
+    if name in _EXISTING_PAGE_CAPS and kwargs.get("doc_id"):
+        kwargs["doc_id"], note = await asyncio.to_thread(
+            resolve_existing_doc_id, vault_id, kwargs["doc_id"])
     try:
         # Most capabilities are sync (DB / filesystem) and belong off the loop.
         # A few are natively async - the ledger writers await a git commit - and
@@ -1108,4 +1230,4 @@ async def execute_capability(name: str, args: dict, vault_id: str,
     except Exception as e:
         logger.exception("capability %s failed", name)
         return f"{name}: error - {e}"
-    return result if isinstance(result, str) else _format_rows(name, result)
+    return note + (result if isinstance(result, str) else _format_rows(name, result))

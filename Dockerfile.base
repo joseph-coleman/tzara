@@ -1,0 +1,63 @@
+# Shared base for every container that needs PyTorch or Docling.
+#
+# tzaraserver and tzaraworker stay on Alpine - they are pure Python and small.
+# Nothing here belongs in them: PyTorch publishes manylinux (glibc) wheels only,
+# so torch cannot be installed on musl at all. This image is the glibc side of
+# the house, built once and shared:
+#
+#   tzara-base    -> document work: docling figure/layout extraction
+#   tzara-jupyter -> tzara-base + jupyter, used by jupyterserver AND -agent
+#
+# Replaces jupyter/base-notebook, which is no longer published to Docker Hub
+# (the project moved to quay.io/jupyter) and still ships Ubuntu 22.04.
+FROM python:3.13-slim
+
+# tini reaps zombies; kernels and pandoc subprocesses would otherwise accumulate.
+# libgl/libglib are OpenCV's runtime deps, pulled in by docling's layout model.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tini \
+        libgl1 \
+        libglib2.0-0 \
+        poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1
+
+# CPU wheels explicitly. The default index pulls the CUDA build: ~5.3 GB of
+# nvidia/triton libraries that never execute without a GPU passed through.
+RUN pip install --no-cache-dir \
+        torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+# Pinned: figure detection rests on the layout model's region boundaries, and a
+# drift in either is silent. Unpinned it had already moved 2.126 -> 2.130.
+RUN pip install --no-cache-dir docling==2.130.0
+
+# No PaddleOCR-derived artifacts. Docling's default OCR backend (RapidOCR) is
+# PP-OCRv6; ingest never enables it (do_ocr=False; scans go to a VLM), but the
+# rapidocr wheel still ships the .onnx weights. Deleting them makes an OCR path
+# enabled by mistake fail loudly instead of running them - or fetching .pth
+# pickles from modelscope.cn at run time.
+RUN rm -rf "$(python -c 'import os, rapidocr; print(os.path.dirname(rapidocr.__file__))')/models"
+
+# Bake the layout model so the container needs no network at run time. Docling
+# otherwise fetches it from HuggingFace on first use, which is the same
+# phone-home pattern that had to be closed for RapidOCR's PP-OCRv6 weights.
+# Add more here (tableformer, picture_classifier) only if a pipeline uses them;
+# layout alone is ~164 MB.
+ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models
+RUN docling-tools models download -o "$DOCLING_ARTIFACTS_PATH" layout \
+    && find "$DOCLING_ARTIFACTS_PATH" -name "*.onnx.data" -size +1G -delete || true
+
+# Belt and braces: if the model is ever missing, fail loudly rather than
+# silently reaching for HuggingFace mid-ingest.
+ENV HF_HUB_OFFLINE=1
+
+# pandoc: DOCX/ODT/EPUB/RTF -> markdown and HTML table -> pipe table during
+# document ingest. GPL, reached only as a subprocess. Its own layer, after the
+# heavy ones, so adding it does not invalidate torch/docling.
+RUN apt-get update && apt-get install -y --no-install-recommends pandoc \
+    && rm -rf /var/lib/apt/lists/*
+
+ENTRYPOINT ["tini", "--"]
+CMD ["python3"]

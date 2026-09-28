@@ -18,9 +18,21 @@ REM dependence on image names, no rmi needed), then force-recreates the
 REM containers from the fresh images. It is cache-aware: unchanged heavy layers
 REM (pip installs) stay cached; changed source busts only the COPY layer onward.
 REM
+REM tzara-base (Dockerfile.base: torch, Docling, poppler, pandoc) is built FIRST.
+REM tzara-jupyter builds FROM it, and Compose does not order builds by image
+REM inheritance, so skipping it leaves jupyter on a stale base. Unchanged, it is a
+REM few seconds of cache hits.
+REM
 REM pgserver / redisserver / ollamaserver are left running (their data + pulled
 REM models persist; no reason to churn them on a code rebuild).
 REM ============================================================================
+
+echo [rebuild] Building the shared tzara-base image (cache-aware)...
+docker-compose --profile build build tzarabase
+if errorlevel 1 (
+    echo [rebuild] BASE BUILD FAILED - aborting. Containers left running OLD code.
+    exit /b 1
+)
 
 echo [rebuild] Building images for the code services (cache-aware)...
 docker-compose build tzaraserver tzaraworker jupyterserver

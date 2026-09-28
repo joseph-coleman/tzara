@@ -70,7 +70,7 @@ class _WikiClient:
     pandas.DataFrame(...). Available: search, related, tagged, backlinks,
     frontmatter; whole-table reads queryDocuments/queryEdges/queryDocumentTags;
     and the analysis views list_orphans/find_near_duplicates/find_missing_links/
-    list_stale_stubs/list_broken_links. (Read-only: writing goes through the
+    list_stale_stubs/list_thin_pages/list_broken_links. (Read-only: writing goes through the
     editor, not here.)"""
     def __init__(self, base, vault):
         self._base, self._vault = base, vault
@@ -142,6 +142,8 @@ class _WikiClient:
     def list_stale_stubs(self, path_prefix="", max_chars=400, stale_days=180, limit=40):
         return self._call("list_stale_stubs", path_prefix=path_prefix,
                          max_chars=max_chars, stale_days=stale_days, limit=limit)
+    def list_thin_pages(self, path_prefix="", limit=20):
+        return self._call("list_thin_pages", path_prefix=path_prefix, limit=limit)
     def list_broken_links(self, path_prefix="", limit=50):
         return self._call("list_broken_links", path_prefix=path_prefix, limit=limit)
 
@@ -799,6 +801,17 @@ class AsyncJupyterManager:
 
             except Exception as e:
                 print(f"Reaper error: {e}")
+
+    async def shutdown_own_kernels(self):
+        """Delete only the kernels this manager spawned. Other processes run kernels
+        on the same server (the worker's document ingest), and a web-process restart
+        must not kill their work; orphans of a crashed process fall to the idle reaper."""
+        async with httpx.AsyncClient() as client:
+            for kernel_id in set(self.kernels.values()):
+                try:
+                    await self._delete_kernel(client, kernel_id)
+                except Exception as e:
+                    print(f"Error deleting kernel {kernel_id}: {e}")
 
     async def interrupt_kernel(self, kernel_id: str) -> bool:
         """SIGINT the running cell (control-channel interrupt via the REST API).

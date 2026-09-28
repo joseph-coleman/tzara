@@ -15,6 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 
 from config import (
     AGENT_TOOL_THINK,
@@ -22,6 +23,7 @@ from config import (
     CHAT_ENABLE_RUN_PYTHON,
     DEFAULT_VAULT,
     MIN_MESSAGES,
+    response_reserve_tokens,
 )
 from src.compaction import (
     log_trim,
@@ -42,12 +44,18 @@ from src.context_providers import (
     PageDataFilesProvider,
 )
 from src import chunker
+from src import vault_index
 from src import llm_backend
+from src.md_syntax import source_page_label
 from src.wikidoc import WikiDoc
 from src.agent_runner import (
     MAX_AGENT_ITERATIONS,
+    TRUNCATION_MARKER,
     AgentRunResult,
     run_agent_loop,
+    truncate_tool_result as _truncate,
+    estimate_request_tokens,
+    usage_event,
 )
 
 logger = logging.getLogger("chat")
@@ -57,9 +65,6 @@ logger = logging.getLogger("chat")
 # ---------------------------------------------------------------------------
 
 SESSION_TTL = 30 * 60   # 30 minutes
-TOOL_RESULT_TRUNCATE = 2000
-CONTENT_SIZE_LIMIT = 100 * 1024  # 100 KB
-SHORT_DOC_THRESHOLD = 3000  # include full content in prompt if under this
 
 # MAX_AGENT_ITERATIONS is re-exported from src.agent_runner (imported above) so
 # existing references and test patch targets (chat.MAX_AGENT_ITERATIONS) keep working.
@@ -91,7 +96,7 @@ def _trim_message_history(
         messages = messages[-max_messages:]
 
     # 2. Character-budget check using actual content sizes
-    response_reserve = max(512, context_length // 8)
+    response_reserve = response_reserve_tokens(context_length)
     budget_chars = int((context_length - response_reserve) * CHARS_PER_TOKEN)
     system_chars = len(system_prompt)
 
@@ -266,6 +271,18 @@ def _revision_label(scratchpad: DocumentScratchpad) -> str:
     return f"{short} ({date_str})" if date_str else short
 
 
+def _resolve_doc_path(doc_path: str, vault: str, source_dir: str = "") -> str:
+    """An existing page's path for a model-supplied reference. Bare names and partial
+    paths resolve vault-wide the way wikilinks do (models often pass just the page
+    name); returns the input unchanged when nothing matches."""
+    if not doc_path or WikiDoc(doc_path, vault=vault).exists():
+        return doc_path
+    resolved = vault_index.resolve(doc_path, source_dir, vault=vault)
+    if not resolved:
+        return doc_path
+    return resolved[:-3] if resolved.lower().endswith(".md") else resolved
+
+
 class ScratchpadCollection:
     """Manages multiple DocumentScratchpads for global chat mode (one vault)."""
 
@@ -273,8 +290,17 @@ class ScratchpadCollection:
         self.vault = vault or DEFAULT_VAULT
         self._pads: dict[str, DocumentScratchpad] = {}
 
+    def resolve(self, doc_url_path: str) -> str:
+        """The path a model-supplied reference denotes. Pads first: a page created
+        this turn is not on disk yet, and must not be resolved onto an existing page
+        that shares its name."""
+        if doc_url_path in self._pads:
+            return doc_url_path
+        return _resolve_doc_path(doc_url_path, self.vault)
+
     def get_or_load(self, doc_url_path: str) -> DocumentScratchpad:
         """Get existing pad or create+load one for the given path."""
+        doc_url_path = self.resolve(doc_url_path)
         if doc_url_path not in self._pads:
             pad = DocumentScratchpad(doc_url_path, self.vault)
             pad.load()
@@ -405,6 +431,7 @@ from src.md_sections import (
     lookup_section as _lookup_section,
     parse_sections as _parse_document_sections,
     replace_section as _replace_section,
+    replace_text_once as _replace_text_once,
     section_body as _section_body,
 )
 
@@ -425,11 +452,12 @@ from src.arg_coercion import arg_as_str as _arg_as_str, arg_as_int as _arg_as_in
 _TOOL_NAMES = {
     "get_document_outline", "get_section", "search_wiki", "read_document",
     "edit_section", "append_to_document", "insert_section", "delete_section",
+    "replace_text",
 }
 
 _GLOBAL_TOOL_NAMES = {
     "search_wiki", "read_document", "get_document_outline",
-    "edit_document", "create_document", "list_documents_by_tag",
+    "edit_document", "create_document", "list_documents_by_tag", "replace_text",
 }
 
 # The computational-RAG tool is opt-in (LLM-authored code execution) and only in
@@ -572,6 +600,10 @@ TOOL_DEFINITIONS = [
                         "type": "integer",
                         "description": "Optional index number from the document outline, for disambiguating duplicate headings.",
                     },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Optional character offset for continuing a long read; a truncated result names the value to pass.",
+                    },
                 },
                 "required": ["section_heading"],
             },
@@ -613,6 +645,10 @@ TOOL_DEFINITIONS = [
                     "section_index": {
                         "type": "integer",
                         "description": "Optional index number to disambiguate duplicate headings.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Optional character offset for continuing a long read; a truncated result names the value to pass.",
                     },
                 },
                 "required": ["document_path"],
@@ -719,6 +755,25 @@ TOOL_DEFINITIONS = [
     },
 ]
 
+# Small-edit tool: the model emits only the passage that changes, so edits inside
+# a long section are not bounded by the reply length.
+TOOL_DEFINITIONS.append({
+    "type": "function",
+    "function": {
+        "name": "replace_text",
+        "description": "Replace ONE exact passage with new text. Use this for small changes - especially inside long sections - instead of rewriting a whole section. `find` must match the document exactly and occur exactly once.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "find": {"type": "string", "description": "The exact text to replace, copied from the document."},
+                "replace": {"type": "string", "description": "The new text."},
+            },
+            "required": ["find", "replace"],
+        },
+    },
+})
+
+
 # Computational-RAG tool (opt-in via CHAT_ENABLE_RUN_PYTHON). Appended rather than
 # inlined so it never reaches the model when disabled.
 if CHAT_ENABLE_RUN_PYTHON:
@@ -798,6 +853,10 @@ GLOBAL_TOOL_DEFINITIONS = [
                     "section_index": {
                         "type": "integer",
                         "description": "Optional index number to disambiguate duplicate headings.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Optional character offset for continuing a long read; a truncated result names the value to pass.",
                     },
                 },
                 "required": ["document_path"],
@@ -890,17 +949,52 @@ GLOBAL_TOOL_DEFINITIONS = [
     },
 ]
 
+GLOBAL_TOOL_DEFINITIONS.append({
+    "type": "function",
+    "function": {
+        "name": "replace_text",
+        "description": "In any wiki document: Replace ONE exact passage with new text. Use this for small changes - especially inside long sections - instead of rewriting a whole section. `find` must match the document exactly and occur exactly once.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "document_path": {"type": "string", "description": "The wiki path of the document to edit."},
+                "find": {"type": "string", "description": "The exact text to replace, copied from the document."},
+                "replace": {"type": "string", "description": "The new text."},
+            },
+            "required": ["document_path", "find", "replace"],
+        },
+    },
+})
+
 
 # ---------------------------------------------------------------------------
 # System prompts
 # ---------------------------------------------------------------------------
 
-def _build_system_prompt(title: str, document_content: str) -> str:
+def _window_for_prompt(content: str, max_chars: int) -> str:
+    """Outline + head + tail of a document too large for the prompt budget. For the
+    streaming path, which has no read tools to fetch the omitted middle."""
+    outline = _build_document_outline(_parse_document_sections(content))
+    prefix = f'Document outline:\n{outline}\n\n' if outline else ''
+    room = max(0, max_chars - len(prefix))
+    head = room * 2 // 3
+    tail = room - head
+    return (prefix + content[:head]
+            + f'\n\n[... characters {head}-{len(content) - tail} of {len(content)} '
+              f'omitted: the document is too long for this model ...]\n\n'
+            + (content[-tail:] if tail else ''))
+
+
+def _build_system_prompt(title: str, document_content: str,
+                         windowed: bool = False) -> str:
     """System prompt for non-tool-capable models (streaming path)."""
+    intro = ('The current document is too long to show in full. Its outline and its '
+             'beginning and end are below; say so if a question needs the omitted part.'
+             if windowed else 'The full content of the current document is below:')
     return (
         f'You are a writing assistant for a personal wiki. '
         f'You are viewing the page titled "{title}".\n\n'
-        f'The full content of the current document is below:\n\n'
+        f'{intro}\n\n'
         f'---\n{document_content}\n---\n\n'
         f'Help the user understand, improve, or expand this document. '
         f'Keep answers concise and relevant.'
@@ -910,13 +1004,6 @@ def _build_system_prompt(title: str, document_content: str) -> str:
 # ---------------------------------------------------------------------------
 # Tool execution
 # ---------------------------------------------------------------------------
-
-def _truncate(text: str, limit: int = TOOL_RESULT_TRUNCATE) -> str:
-    """Truncate text to limit, appending a note if truncated."""
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "\n\n[truncated - content exceeds display limit]"
-
 
 def _clean_agent_response(text: str) -> str:
     """Filter out system prompt regurgitation from model response."""
@@ -1020,8 +1107,10 @@ async def _do_search_wiki(
             prefix = "[linked] " if r.get("source") == "graph" else ""
             logger.info(f"{prefix=}")
             logger.info(r.keys())
-            lines.append(f"- {prefix}[[/{wiki_path}]] > {header}\n  {snippet}")
-        return _truncate("\n".join(lines))
+            page = source_page_label(r.get("page_start"), r.get("page_end"))
+            page = f" ({page})" if page else ""
+            lines.append(f"- {prefix}[[/{wiki_path}]] > {header}{page}\n  {snippet}")
+        return _truncate("\n".join(lines), llm_mgr)
     except Exception as e:
         logger.warning("search_wiki failed: %s", e)
         return f"Search unavailable: {e}"
@@ -1054,7 +1143,7 @@ async def _execute_tool(
             return f"Section '{heading}' not found. Available sections: {available}"
 
         body = _section_body(scratchpad.content, section)
-        return _truncate(body)
+        return _truncate(body, llm_mgr, _arg_as_int(tool_args.get("offset")), pageable=True)
 
     elif tool_name == "search_wiki":
         return await _do_search_wiki(
@@ -1068,7 +1157,13 @@ async def _execute_tool(
             return "Error: document_path is required"
 
         vault = scratchpad.vault if scratchpad else DEFAULT_VAULT
+        requested = doc_path
+        current_dir = os.path.dirname(WikiDoc(
+            scratchpad.document_url_path, vault=vault).relative_file_path() or "") if scratchpad else ""
+        doc_path = _resolve_doc_path(doc_path, vault, current_dir)
         target = WikiDoc(doc_path, vault=vault)
+        resolved_note = (f"(Resolved '{requested}' to '{doc_path}'.)\n\n"
+                         if doc_path != requested else "")
 
         # Prefer the scratchpad for the current document so in-progress (unconfirmed)
         # edits are reflected; otherwise load the other document read-only from disk.
@@ -1079,7 +1174,8 @@ async def _execute_tool(
         elif target.exists():
             content = target.get_content() or ""
         else:
-            return f"Document '{doc_path}' not found."
+            return (f"Document '{doc_path}' not found. Use search_wiki to find the "
+                    f"page's path.")
 
         if not content:
             return f"Document '{doc_path}' is empty."
@@ -1095,9 +1191,9 @@ async def _execute_tool(
                 available = _describe_sections(sections)
                 return f"Section '{heading}' not found in {doc_path}. Available: {available}"
             body = _section_body(content, section)
-            return _truncate(body)
+            return resolved_note + _truncate(body, llm_mgr, _arg_as_int(tool_args.get("offset")), pageable=True)
 
-        return _truncate(content)
+        return resolved_note + _truncate(content, llm_mgr, _arg_as_int(tool_args.get("offset")), pageable=True)
 
     elif tool_name == "edit_section":
         heading = _arg_as_str(tool_args.get("section_heading"))
@@ -1120,6 +1216,15 @@ async def _execute_tool(
                                                  heading, idx) or section)
         preview = new_content.strip()[:200]
         return f"Section '{section['heading']}' updated ({len(old_body)} chars → {len(new_body)} chars). Updated content starts with: {preview}"
+
+    elif tool_name == "replace_text":
+        find = _arg_as_str(tool_args.get("find"))
+        replace = _arg_as_str(tool_args.get("replace"))
+        new_content, err = _replace_text_once(scratchpad.content, find, replace)
+        if err:
+            return f"replace_text: {err}"
+        scratchpad.content = new_content
+        return f"Replaced 1 passage ({len(find)} chars -> {len(replace)} chars)."
 
     elif tool_name == "append_to_document":
         content = _arg_as_str(tool_args.get("content"))
@@ -1198,6 +1303,7 @@ def _global_status_label(tool_name: str) -> str:
         "edit_document": "Editing document...",
         "create_document": "Creating document...",
         "list_documents_by_tag": "Browsing by tag...",
+        "replace_text": "Replacing text...",
     }
     return labels.get(tool_name, f"Executing {tool_name}...")
 
@@ -1226,10 +1332,41 @@ def _global_activity_narration(tool_name: str, tool_args: dict) -> str:
     elif tool_name == "list_documents_by_tag":
         tag = _arg_as_str(tool_args.get("tag", ""))
         return f"Listed documents tagged '{tag}'"
+    elif tool_name == "replace_text":
+        path = _arg_as_str(tool_args.get("document_path", ""))
+        return f"Edited a passage in {path}"
     return f"Executed {tool_name}"
 
 
+# Global tools that act on an existing page by `document_path`.
+_GLOBAL_EXISTING_PAGE_TOOLS = frozenset({
+    "read_document", "get_document_outline", "edit_document", "replace_text",
+})
+
+
 async def _execute_global_tool(
+    tool_name: str,
+    tool_args: dict,
+    collection: ScratchpadCollection,
+    session=None,
+    llm_mgr=None,
+    status_callback=None,
+) -> str:
+    """Resolve a bare page name once (like a wikilink), tell the model the full path,
+    then run the tool against it."""
+    note = ""
+    requested = _arg_as_str(tool_args.get("document_path"))
+    if tool_name in _GLOBAL_EXISTING_PAGE_TOOLS and requested:
+        resolved = collection.resolve(requested)
+        if resolved != requested:
+            note = f"(Resolved '{requested}' to '{resolved}'.)\n\n"
+            tool_args = {**tool_args, "document_path": resolved}
+    return note + await _run_global_tool(
+        tool_name, tool_args, collection, session=session, llm_mgr=llm_mgr,
+        status_callback=status_callback)
+
+
+async def _run_global_tool(
     tool_name: str,
     tool_args: dict,
     collection: ScratchpadCollection,
@@ -1264,9 +1401,9 @@ async def _execute_global_tool(
                 available = _describe_sections(sections)
                 return f"Section '{heading}' not found in {doc_path}. Available: {available}"
             body = _section_body(pad.content, section)
-            return _truncate(body)
+            return _truncate(body, llm_mgr, _arg_as_int(tool_args.get("offset")), pageable=True)
 
-        return _truncate(pad.content)
+        return _truncate(pad.content, llm_mgr, _arg_as_int(tool_args.get("offset")), pageable=True)
 
     elif tool_name == "get_document_outline":
         doc_path = _arg_as_str(tool_args.get("document_path"))
@@ -1278,6 +1415,21 @@ async def _execute_global_tool(
         sections = _parse_document_sections(pad.content)
         outline = _build_document_outline(sections)
         return outline or "(document has no sections)"
+
+    elif tool_name == "replace_text":
+        doc_path = _arg_as_str(tool_args.get("document_path"))
+        find = _arg_as_str(tool_args.get("find"))
+        replace = _arg_as_str(tool_args.get("replace"))
+        if not doc_path:
+            return "Error: document_path is required"
+        pad = collection.get_or_load(doc_path)
+        if not pad.content:
+            return f"Document '{doc_path}' not found."
+        new_content, err = _replace_text_once(pad.content, find, replace)
+        if err:
+            return f"replace_text: {err}"
+        pad.content = new_content
+        return f"Replaced 1 passage in {doc_path} ({len(find)} chars -> {len(replace)} chars)."
 
     elif tool_name == "edit_document":
         doc_path = _arg_as_str(tool_args.get("document_path"))
@@ -1479,8 +1631,16 @@ async def _run_pending_python_generator(
     while not artifact_queue.empty():
         yield f"data: {json.dumps({'artifact': artifact_queue.get_nowait()})}\n\n"
 
-    output = await exec_task
+    # Capped like any tool result: a print() of a whole document would otherwise
+    # land in one message no compaction step can drop or fold.
+    output = _truncate(await exec_task, llm_mgr)
     yield f"data: {json.dumps({'action_executed': {'success': True, 'message': 'Code executed.'}})}\n\n"
+    # The captured output reaches the model as a continuation message, not a tool
+    # result, so surface it to the trace view explicitly.
+    trace = {"activity": "Python output returned to the model",
+             "detail": {"tool": "run_python", "result": output,
+                        "truncated": TRUNCATION_MARKER in output}}
+    yield f"data: {json.dumps(trace)}\n\n"
 
     continuation = (
         "The user APPROVED and the code you proposed was executed. Its output "
@@ -1581,8 +1741,19 @@ async def _chat_response_generator_streaming(
         doc_content = pad.content or "(Document not found)"
         title = pad.title
 
-        # 2. Build system prompt
-        system_prompt = _build_system_prompt(title, doc_content)
+        # 2. Build system prompt. No read tools on this path, so a document over
+        #    half the budget is windowed (outline + head + tail) rather than sent
+        #    whole into a request the server would silently front-truncate.
+        context_length = await llm_mgr.get_context_length()
+        max_doc_chars = int((context_length - response_reserve_tokens(context_length))
+                            * CHARS_PER_TOKEN * 0.5)
+        windowed = len(doc_content) > max_doc_chars
+        if windowed:
+            doc_content = _window_for_prompt(doc_content, max_doc_chars)
+            note = ("Document too long for this model's context: showing its outline "
+                    "plus the beginning and end")
+            yield f"data: {json.dumps({'activity': note})}\n\n"
+        system_prompt = _build_system_prompt(title, doc_content, windowed)
 
         # 3. Append user message
         session.messages.append({"role": "user", "content": user_message})
@@ -1609,9 +1780,16 @@ async def _chat_response_generator_streaming(
 
         # 5. Stream from Ollama
         full_response = ""
+        estimated = estimate_request_tokens(session.messages, system_prompt, [])
+        llm_mgr.last_usage = {}
+        llm_t0 = time.monotonic()
         async for token in llm_mgr.chat_stream(session.messages, system=system_prompt):
             full_response += token
             yield f"data: {json.dumps({'token': token})}\n\n"
+        usage = usage_event(1, SimpleNamespace(**llm_mgr.last_usage), estimated,
+                            llm_mgr._context_length,
+                            int((time.monotonic() - llm_t0) * 1000))
+        yield _usage_sse(usage)
 
         # 6. Append assistant response to session history
         session.messages.append({"role": "assistant", "content": full_response})
@@ -1642,6 +1820,7 @@ def _status_label(tool_name: str) -> str:
         "append_to_document": "Appending to document...",
         "insert_section": "Inserting section...",
         "delete_section": "Deleting section...",
+        "replace_text": "Replacing text...",
         "run_python": "Preparing Python to run...",
     }
     return labels.get(tool_name, f"Executing {tool_name}...")
@@ -1674,6 +1853,8 @@ def _activity_narration(tool_name: str, tool_args: dict) -> str:
     elif tool_name == "delete_section":
         heading = _arg_as_str(tool_args.get("section_heading", ""))
         return f"Deleted section '{heading}'"
+    elif tool_name == "replace_text":
+        return "Edited a passage"
     return f"Executed {tool_name}"
 
 
@@ -1751,6 +1932,21 @@ async def _maybe_checkpoint(
     yield f"data: {json.dumps({'activity': f'Compacted {len(fold_indices)} earlier messages into a summary'})}\n\n"
 
 
+def _usage_sse(evt: dict) -> str:
+    """SSE for a runner `usage` event (measured vs estimated request size)."""
+    usage = {k: v for k, v in evt.items() if k != "type"}
+    return f"data: {json.dumps({'usage': usage})}\n\n"
+
+
+def _window_drop_notice(before: int, after: int) -> str | None:
+    """Activity SSE for a sliding-window drop, which is otherwise silent."""
+    dropped = before - after
+    if dropped <= 0:
+        return None
+    text = f"Dropped {dropped} oldest messages to fit the context window"
+    return f"data: {json.dumps({'activity': text})}\n\n"
+
+
 async def _agent_loop(
     session: ChatSession, user_message: str, llm_mgr
 ) -> AsyncGenerator[str, None]:
@@ -1790,15 +1986,26 @@ async def _agent_loop(
                                          url_path=session.document_url_path,
                                          revision=rev_label),
                 DocumentContentProvider(scratchpad.content, outline, revision=rev_label),
-                PageDataFilesProvider(data_files),
+                PageDataFilesProvider(
+                    data_files,
+                    page_filename=os.path.basename(WikiDoc(
+                        session.document_url_path, vault=session.vault,
+                    ).relative_file_path() or ""),
+                    revision=rev_label,
+                ),
                 ToolDescriptionProvider(mode="document"),
                 InstructionsProvider(mode="document"),
             ]
             tool_defs = TOOL_DEFINITIONS
             tool_names = _TOOL_NAMES
 
-        context_length = llm_mgr._context_length or 4096
-        system_prompt, system_prompt_tokens = assemble_system_prompt(providers)
+        # Awaited (cached): global mode reaches here without supports_tools() having
+        # loaded capabilities, which would otherwise budget against the 4096 fallback.
+        context_length = await llm_mgr.get_context_length()
+        system_prompt, system_prompt_tokens = assemble_system_prompt(
+            providers,
+            total_budget_tokens=context_length - response_reserve_tokens(context_length),
+        )
 
         # 3. Append user message, then checkpoint-summarize old history if large,
         #    then run the append-only sliding-window safety net.
@@ -1806,12 +2013,16 @@ async def _agent_loop(
         log_history_stats("user-added", session.messages, system_prompt)
         async for evt in _maybe_checkpoint(session, system_prompt_tokens, llm_mgr):
             yield evt
+        before = len(session.messages)
         session.messages = run_compaction_pipeline(
             session.messages,
             system_prompt_tokens=system_prompt_tokens,
             context_length=context_length,
             max_messages=llm_mgr.compute_max_messages(),
         )
+        notice = _window_drop_notice(before, len(session.messages))
+        if notice:
+            yield notice
         log_history_stats("post-compaction/pre-loop", session.messages, system_prompt)
 
         # 4. Agent loop - delegate to the shared engine (src.agent_runner), translating
@@ -1868,9 +2079,18 @@ async def _agent_loop(
             elif etype == "status":
                 yield f"data: {json.dumps({'status': evt['text']})}\n\n"
             elif etype == "activity":
-                yield f"data: {json.dumps({'activity': evt['text']})}\n\n"
+                payload = {'activity': evt['text']}
+                detail = evt.get("detail")
+                if isinstance(detail, dict):
+                    result_text = detail.get("result")
+                    if isinstance(result_text, str):
+                        detail = {**detail, "truncated": TRUNCATION_MARKER in result_text}
+                    payload['detail'] = detail
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
             elif etype == "retract":
                 yield f"data: {json.dumps({'retract': True})}\n\n"
+            elif etype == "usage":
+                yield _usage_sse(evt)
 
         # Unpack engine result into the locals the proposal logic below expects.
         # pending_python_code is the run_python case of the generic approval gate.
@@ -1972,6 +2192,15 @@ async def _agent_loop(
             # frontend explain what happened.
             session.reached_max_steps = True
             yield f"data: {json.dumps({'stream_error': True})}\n\n"
+        elif run_result.output_truncated:
+            # The answer was cut off at the output length limit. Show what arrived and
+            # offer the same manual resume as max-steps so the model can finish it.
+            if not already_streamed and final_text:
+                clean_text = _clean_agent_response(final_text)
+                if clean_text:
+                    yield f"data: {json.dumps({'token': clean_text})}\n\n"
+            session.reached_max_steps = True
+            yield f"data: {json.dumps({'output_limit': True})}\n\n"
         elif already_streamed:
             pass  # Response was already streamed live
         elif final_text:
@@ -1997,14 +2226,19 @@ async def _agent_loop(
         if summary_content:
             session.messages.append({"role": "assistant", "content": summary_content})
 
-        # Run compaction pipeline - tool results from this loop get shrunk immediately,
-        # older turns get aged, and sliding window is the safety net for small contexts
+        # Append-only safety net: drops the oldest whole message groups only when
+        # history exceeds the context budget; kept messages are never rewritten.
+        # Summarization (_maybe_checkpoint) runs at the start of the next turn.
+        before = len(session.messages)
         session.messages = run_compaction_pipeline(
             session.messages,
             system_prompt_tokens=system_prompt_tokens,
             context_length=context_length,
             max_messages=llm_mgr.compute_max_messages(),
         )
+        notice = _window_drop_notice(before, len(session.messages))
+        if notice:
+            yield notice
 
         # 7. Done event
         yield f"data: {json.dumps({'done': True, 'session_id': session.session_id})}\n\n"

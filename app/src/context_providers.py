@@ -116,16 +116,21 @@ class DocumentContentProvider(ContextProvider):
     priority = 20
     kind: Literal["instruction", "data"] = "data"
 
-    def __init__(self, doc_content: str, outline: str, short_doc_threshold: int = 3000,
+    def __init__(self, doc_content: str, outline: str, short_doc_threshold: int | None = None,
                  revision: str = ""):
         self.doc_content = doc_content
         self.outline = outline
         self.short_doc_threshold = short_doc_threshold
         self.revision = revision
 
+    def _under_threshold(self) -> bool:
+        """No fixed threshold by default: the budget gate in render() decides."""
+        return (self.short_doc_threshold is None
+                or len(self.doc_content) <= self.short_doc_threshold)
+
     def estimate_tokens(self) -> int:
         chars = 0
-        if len(self.doc_content) <= self.short_doc_threshold:
+        if self._under_threshold():
             chars += len(self.doc_content) + 60  # framing text
         if self.outline:
             chars += len(self.outline) + 25  # "## Document Outline\n"
@@ -134,8 +139,8 @@ class DocumentContentProvider(ContextProvider):
     def render(self, remaining_budget_tokens: int) -> str | None:
         parts = []
 
-        # Include full content if short enough and budget allows
-        if len(self.doc_content) <= self.short_doc_threshold:
+        # Include full content when it fits within half the remaining budget
+        if self._under_threshold():
             content_tokens = int((len(self.doc_content) + 60) / CHARS_PER_TOKEN)
             if content_tokens < remaining_budget_tokens * 0.5:
                 # Label only - "current" would be an outright false claim under a
@@ -176,36 +181,59 @@ class PageDataFilesProvider(ContextProvider):
 
     kind="instruction": the sentence is authored here; only the filenames come
     from the document, and they're rendered inline as code spans.
+
+    Also names the page's OWN source file (run_python only). LLM-authored code
+    knows plain Python, not injected helpers, so stating where the file is lets
+    it `open()` the page text instead of pasting it into code as a literal.
     """
 
     name = "page_data_files"
     priority = 25  # after document_content (20), before tool_descriptions (30)
     kind: Literal["instruction", "data"] = "instruction"
 
-    def __init__(self, filenames: list[str]):
+    def __init__(self, filenames: list[str], page_filename: str = "",
+                 revision: str = ""):
         # Cap defensively so a doc that links dozens of files can't blow the budget.
         self.filenames = list(filenames)[:40]
+        self.page_filename = page_filename if CHAT_ENABLE_RUN_PYTHON else ""
+        self.revision = revision
 
     def _body(self) -> str:
-        listed = ", ".join(f"`{f}`" for f in self.filenames)
-        example = self.filenames[0] if self.filenames else "data.csv"
-        return (
-            "## Attached data files\n"
-            "This page references these data files. The run_python kernel's working "
-            "directory is the folder that contains this page, so read each file by "
-            "the path shown below (relative to that folder) - e.g. "
-            f"`pd.read_csv('{example}')` - never a path that includes the page's own "
-            "name. Files: " + listed + "\n\n"
-        )
+        parts = []
+        if self.filenames:
+            listed = ", ".join(f"`{f}`" for f in self.filenames)
+            example = self.filenames[0]
+            parts.append(
+                "## Attached data files\n"
+                "This page references these data files. The run_python kernel's working "
+                "directory is the folder that contains this page, so read each file by "
+                "the path shown below (relative to that folder) - e.g. "
+                f"`pd.read_csv('{example}')` - never a path that includes the page's own "
+                "name. Files: " + listed + "\n\n"
+            )
+        if self.page_filename:
+            name = self.page_filename.replace("'", "\\'")
+            text = (
+                "## This page's source file\n"
+                f"This page's own markdown source is `{self.page_filename}` in the "
+                "run_python kernel's working directory. To compute over the page text, "
+                f"read it with `open('{name}', encoding='utf-8').read()` instead of "
+                "pasting text into code."
+            )
+            if self.revision:
+                text += (f" It holds the current saved version, not revision "
+                         f"{self.revision}.")
+            parts.append(text + "\n\n")
+        return "".join(parts)
 
     def estimate_tokens(self) -> int:
         return int(len(self._body()) / CHARS_PER_TOKEN)
 
     def render(self, remaining_budget_tokens: int) -> str | None:
-        return self._body() if self.filenames else None
+        return self._body() or None
 
     def is_enabled(self) -> bool:
-        return bool(self.filenames)
+        return bool(self.filenames or self.page_filename)
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +264,7 @@ class ToolDescriptionProvider(ContextProvider):
                 '- **read_document**: Read the full content or a specific section of any document\n'
                 '- **get_document_outline**: View the section structure of any document\n'
                 '- **edit_document**: Replace the body of a section in any document\n'
+                '- **replace_text**: Replace one exact passage in any document (small edits)\n'
                 '- **create_document**: Create a new wiki document\n'
                 '- **list_documents_by_tag**: Browse documents by tag\n\n'
             )
@@ -251,6 +280,7 @@ class ToolDescriptionProvider(ContextProvider):
             '- **append_to_document**: Add text to the end of the document\n'
             '- **insert_section**: Add a new section (optionally after a specific section)\n'
             '- **delete_section**: Remove a section\n'
+            '- **replace_text**: Replace one exact passage (small edits, long sections)\n'
         )
         if CHAT_ENABLE_RUN_PYTHON:
             text += (

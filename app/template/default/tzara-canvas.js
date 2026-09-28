@@ -7699,9 +7699,16 @@
           if (!document.getElementById("tzara-canvas-node-styles")) {
             const styleEl = document.createElement("style");
             styleEl.id = "tzara-canvas-node-styles";
+            // Standard scrollbar-* properties are Firefox-only here: in Chrome
+            // 121+ they override ::-webkit-scrollbar and fall back to the OS
+            // scrollbar, which on macOS is an auto-hiding overlay with zero
+            // layout width (so _scrollbarHit can't find it). A styled
+            // ::-webkit-scrollbar stays visible and occupies real width.
             styleEl.textContent = `
-              .tzara-canvas-root .canvas-node,
-              .tzara-canvas-root .canvas-node-scroll { scrollbar-width: thin; scrollbar-color: var(--tc-scrollbar-thumb, #888) transparent; }
+              @supports not selector(::-webkit-scrollbar) {
+                .tzara-canvas-root .canvas-node,
+                .tzara-canvas-root .canvas-node-scroll { scrollbar-width: thin; scrollbar-color: var(--tc-scrollbar-thumb, #888) transparent; }
+              }
               .tzara-canvas-root .canvas-node::-webkit-scrollbar,
               .tzara-canvas-root .canvas-node-scroll::-webkit-scrollbar { width: 6px; }
               .tzara-canvas-root .canvas-node::-webkit-scrollbar-track,
@@ -9724,16 +9731,21 @@
 
             // If the wheel is over (or operating on) a node whose content
             // overflows, scroll that node instead of zooming the canvas.
+            // Overflow is tested directly rather than via _scrollbarWidth:
+            // macOS overlay scrollbars occupy no layout width, so a width
+            // check never sees them. A trackpad pinch arrives as a wheel
+            // event with ctrlKey set - that always zooms the canvas.
             const mouseX = e.clientX - rect.left;
             const mouseY = e.clientY - rect.top;
             const wheelWorld = this.toWorld(mouseX, mouseY);
             const hovered = this.hitNode(wheelWorld.x, wheelWorld.y);
             let scrollTarget = null;
-            if (hovered && hovered._scrollEl && this._scrollbarWidth(hovered) > 0) {
-                scrollTarget = hovered;
-            } else if (this.selectedNodes.length === 1) {
-                const sel = this.selectedNodes[0];
-                if (sel._scrollEl && this._scrollbarWidth(sel) > 0) scrollTarget = sel;
+            if (!e.ctrlKey) {
+                if (hovered && this._canScroll(hovered)) {
+                    scrollTarget = hovered;
+                } else if (this.selectedNodes.length === 1 && this._canScroll(this.selectedNodes[0])) {
+                    scrollTarget = this.selectedNodes[0];
+                }
             }
             if (scrollTarget) {
                 e.preventDefault();
@@ -11666,14 +11678,11 @@
           ctx.restore();
         }
 
-        _borders(node) {
-          const cs = getComputedStyle(node._dom);
-          return {
-            l: parseFloat(cs.borderLeftWidth)   || 0,
-            r: parseFloat(cs.borderRightWidth)  || 0,
-            t: parseFloat(cs.borderTopWidth)    || 0,
-            b: parseFloat(cs.borderBottomWidth) || 0,
-          };
+        _canScroll(node) {
+          // Content overflows vertically, whether or not the scrollbar takes
+          // layout space (overlay scrollbars on macOS report zero width).
+          const dom = node._scrollEl;
+          return !!dom && dom.scrollHeight > dom.clientHeight;
         }
 
         _scrollbarWidth(node) {
@@ -11689,16 +11698,25 @@
         }
 
         _scrollbarHit(node, x, y) {
-          // Scrollbar sits inside the content box (offset by the left border)
-          // at the right edge of content, full content height.
-          const sbw = this._scrollbarWidth(node);
-          if (!sbw) return 0;
-          const b = this._borders(node);
+          // Track geometry comes from the scroll element's own layout box, so
+          // it holds for both the node itself (text nodes) and the inset
+          // inner wrapper (file nodes). Node DOM is border-box: the track
+          // ends at the inside of the right border, not at node.width.
+          // Overlay scrollbars (Firefox on macOS) take no layout width and
+          // auto-hide; give them a fixed grab strip at the content's edge.
+          if (!this._canScroll(node)) return 0;
+          const el = node._scrollEl, dom = node._dom;
+          const layoutW = this._scrollbarWidth(node);
+          const sbw = layoutW || 8;
+          // Scroll element's top-left in node-local layout px (= world units).
+          const ox = el === dom ? 0 : dom.clientLeft + el.offsetLeft;
+          const oy = el === dom ? 0 : dom.clientTop  + el.offsetTop;
+          const trackRight = ox + el.clientLeft + el.clientWidth + layoutW;
+          const trackLeft  = trackRight - sbw;
+          const top = oy + el.clientTop, bottom = top + el.clientHeight;
           const sx = x - node.x, sy = y - node.y;
-          const trackLeft  = b.l + node.width - sbw;
-          const trackRight = b.l + node.width;
           const onTrack = sx >= trackLeft && sx <= trackRight
-                       && sy >= b.t && sy <= b.t + node.height;
+                       && sy >= top && sy <= bottom;
           return onTrack ? sbw : 0;
         }
 

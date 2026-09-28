@@ -1,6 +1,6 @@
 # Welcome to Tzara
 
-This is your **{{vault}}** vault's start page. Everything here is an ordinary markdown file on disk - edit it, delete it, or replace it entirely. 
+This is your **{{vault}}** vault's start page. Everything here is an ordinary markdown file on disk - edit it, delete it, or replace it entirely.  
 
 ## Getting started
 
@@ -19,5 +19,6 @@ The help documentation and example agents and editors live in the **system vault
 - [Help home](/wiki/{{system_vault}}/help)
 - [Markdown syntax by example](/wiki/{{system_vault}}/help/markdown-syntax)
 - [Jupyter](/wiki/{{system_vault}}/help/jupyter) information and [Jupyter Examples](/wiki/{{system_vault}}/help/jupyter/jupyter-examples)
-
-> The links above assume the default system-vault name (`dada`). If you set `SYSTEM_VAULT` to something else, adjust the vault segment in the URL.
+    
+!!! information "For your information:"
+    This page was automatically created when you created a new vault from within Tzara, and at the time, your system vault is configured to be at [[{{system_vault}}]].  If you have set `SYSTEM_VAULT` environment variable to something else after this page was created,  you'll need to edit the "vault" portion of the links above accordingly.  If you don't want default pages created, edit or delete the `main.md` file in the source code at `app/seed/default/`.   

@@ -14,12 +14,23 @@
 # containers from the fresh images. It is cache-aware: unchanged heavy layers
 # (pip installs) stay cached; changed source busts only the COPY layer onward.
 #
+# tzara-base (Dockerfile.base: torch, Docling, poppler, pandoc) is built FIRST.
+# tzara-jupyter builds FROM it, and Compose does not order builds by image
+# inheritance, so skipping it leaves jupyter on a stale base. Unchanged, it is a
+# few seconds of cache hits.
+#
 # pgserver / redisserver / ollamaserver are left running (their data + pulled
 # models persist; no reason to churn them on a code rebuild).
 #
 # Keep this file LF-only: a CR in the shebang breaks the interpreter under WSL.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+echo "[rebuild] Building the shared tzara-base image (cache-aware)..."
+if ! docker-compose --profile build build tzarabase; then
+    echo "[rebuild] BASE BUILD FAILED - aborting. Containers left running OLD code." >&2
+    exit 1
+fi
 
 echo "[rebuild] Building images for the code services (cache-aware)..."
 if ! docker-compose build tzaraserver tzaraworker jupyterserver; then

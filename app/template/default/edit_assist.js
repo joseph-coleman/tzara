@@ -1942,9 +1942,11 @@
     function buildCitationDef(id, candidate) {
       // `[^id]: [[/path#anchor | Title]] - "quote…"`
       // Anchors are a python-markdown TOC slug of the deepest header in
-      // the chunk's header_path; the server computes them so the JS side
-      // doesn't need to duplicate the slugify logic.
-      const title = candidate.title || candidate.wiki_path;
+      // the chunk's header_path, or `page-N` for a chunk of an ingested
+      // document (title gains ", p. N"); the server computes them so the JS
+      // side doesn't need to duplicate the slugify logic.
+      let title = candidate.title || candidate.wiki_path;
+      if (candidate.page_label) title += ", " + candidate.page_label;
       let target = "/" + candidate.wiki_path;
       if (candidate.header_anchor) target += "#" + candidate.header_anchor;
       const link = "[[" + target + " | " + title + "]]";
@@ -2059,7 +2061,8 @@
 
           const label = document.createElement("div");
           label.className = "edit-assist-picker-title";
-          label.textContent = c.title || c.wiki_path;
+          label.textContent = (c.title || c.wiki_path)
+            + (c.page_label ? ", " + c.page_label : "");
           item.appendChild(label);
 
           if (c.header_path) {

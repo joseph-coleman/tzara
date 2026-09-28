@@ -301,6 +301,120 @@ function initChat(config) {
   }
 
   /**
+   * One activity-log row. With a trace `detail` ({tool, args, result, ms,
+   * truncated}) the row expands to show exactly what the model sent and got back.
+   */
+  function buildActivityEntry(text, detail) {
+    if (!detail) {
+      const entry = document.createElement('div');
+      entry.className = 'chat-activity-entry';
+      entry.textContent = text;
+      return entry;
+    }
+    const entry = document.createElement('details');
+    entry.className = 'chat-activity-entry chat-activity-trace';
+    const summary = document.createElement('summary');
+    summary.textContent = text;
+    const meta = [];
+    if (typeof detail.result === 'string') meta.push(detail.result.length.toLocaleString() + ' chars');
+    if (typeof detail.ms === 'number') meta.push(detail.ms.toLocaleString() + ' ms');
+    if (meta.length) {
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'chat-trace-meta';
+      metaSpan.textContent = ' · ' + meta.join(' · ');
+      summary.appendChild(metaSpan);
+    }
+    if (detail.truncated) {
+      const badge = document.createElement('span');
+      badge.className = 'chat-trace-truncated';
+      badge.textContent = 'truncated';
+      summary.appendChild(badge);
+    }
+    entry.appendChild(summary);
+
+    const addBlock = (label, value) => {
+      const heading = document.createElement('div');
+      heading.className = 'chat-trace-label';
+      heading.textContent = label;
+      const pre = document.createElement('pre');
+      pre.className = 'chat-trace-body';
+      pre.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      entry.appendChild(heading);
+      entry.appendChild(pre);
+    };
+    if (detail.args !== undefined) addBlock((detail.tool || 'tool') + ' arguments', detail.args);
+    if (detail.result !== undefined) addBlock('Result sent to the model', detail.result);
+    return entry;
+  }
+
+  /**
+   * One per-LLM-call accounting row: server-measured prompt tokens vs the
+   * app's estimate, with badges when the request likely overflowed the context
+   * window or the reply was cut off at the output limit.
+   */
+  function buildUsageEntry(u) {
+    const fmt = (n) => Number(n).toLocaleString();
+    const secs = (ms) => (ms / 1000).toFixed(1) + ' s';
+    const t = u.timings || null;
+    // Tokens served from the prompt cache: the server's cache_n when reported (llama.cpp),
+    // else prompt size minus tokens actually processed.
+    const cached = !t ? 0 : (t.cache_n != null ? t.cache_n
+      : (u.prompt_tokens && t.prompt_n != null ? Math.max(0, u.prompt_tokens - t.prompt_n) : 0));
+    const ctx = u.context_length ? ' / ' + fmt(u.context_length) : '';
+    let text = 'Step ' + u.step + ' \u00b7 ';
+    if (u.prompt_tokens) {
+      text += fmt(u.prompt_tokens) + ctx + ' prompt tokens';
+      if (cached) text += ' (' + fmt(cached) + ' cached)';
+      text += ' \u00b7 est. ' + fmt(u.estimated_tokens);
+      if (u.completion_tokens) text += ' \u00b7 ' + fmt(u.completion_tokens) + ' out';
+    } else {
+      text += 'est. ' + fmt(u.estimated_tokens) + ctx + ' prompt tokens (server reported no usage)';
+    }
+    if (u.llm_ms != null) text += ' \u00b7 ' + secs(u.llm_ms);
+
+    // With a server timing breakdown the row expands; otherwise it stays one line.
+    let entry, head;
+    if (t) {
+      entry = document.createElement('details');
+      entry.className = 'chat-activity-entry chat-activity-trace chat-trace-usage';
+      head = document.createElement('summary');
+      entry.appendChild(head);
+    } else {
+      entry = head = document.createElement('div');
+      entry.className = 'chat-activity-entry chat-trace-usage';
+    }
+    head.appendChild(document.createTextNode(text));
+    const badge = (label) => {
+      const b = document.createElement('span');
+      b.className = 'chat-trace-truncated';
+      b.textContent = label;
+      head.appendChild(b);
+    };
+    if (u.overflow) badge('context full');
+    if (u.finish_reason === 'length') badge('output limit');
+
+    if (t) {
+      const rate = (n, ms) => (n && ms) ? ' (' + (n / (ms / 1000)).toFixed(1) + ' tok/s)' : '';
+      const lines = [];
+      if (t.prompt_n != null) {
+        lines.push('Read prompt: ' + fmt(t.prompt_n) + ' new tokens in ' + secs(t.prompt_ms || 0) +
+          rate(t.prompt_n, t.prompt_ms) + (cached ? ', ' + fmt(cached) + ' reused from cache' : ''));
+      }
+      if (t.predicted_n != null) {
+        lines.push('Generate: ' + fmt(t.predicted_n) + ' tokens in ' + secs(t.predicted_ms || 0) +
+          rate(t.predicted_n, t.predicted_ms));
+      }
+      if (t.load_ms && t.load_ms > 50) lines.push('Model load: ' + secs(t.load_ms));
+      if (u.llm_ms != null) lines.push('Wall clock: ' + secs(u.llm_ms) + ' (request to last token)');
+      const pre = document.createElement('pre');
+      pre.className = 'chat-trace-body';
+      pre.textContent = lines.join('\n');
+      entry.appendChild(pre);
+    }
+    return entry;
+  }
+
+  /**
    * Read an SSE stream and dispatch events to the chat UI.
    * Used by both sendChatMessage and confirmAction.
    * @param {ReadableStreamDefaultReader} reader
@@ -351,7 +465,7 @@ function initChat(config) {
           }, 1000);
           scrollHistory(history);
         }
-        if (evt.activity) {
+        if (evt.activity || evt.usage) {
           if (!activityLog) {
             activityLog = document.createElement('div');
             activityLog.className = 'chat-activity-log';
@@ -361,10 +475,9 @@ function initChat(config) {
               history.appendChild(activityLog);
             }
           }
-          const entry = document.createElement('div');
-          entry.className = 'chat-activity-entry';
-          entry.textContent = evt.activity;
-          activityLog.appendChild(entry);
+          activityLog.appendChild(evt.usage
+            ? buildUsageEntry(evt.usage)
+            : buildActivityEntry(evt.activity, evt.detail));
           activityLog.scrollTop = activityLog.scrollHeight;  // pin inner log to newest
           scrollHistory(history);
         }
@@ -418,6 +531,11 @@ function initChat(config) {
           appendContinueCard('The model returned a malformed response',
             'The assistant’s reply could not be parsed after several retries. ' +
             'Continue to try again.');
+        }
+        if (evt.output_limit) {
+          appendContinueCard('The reply hit the output length limit',
+            'The answer was cut off before it finished. Continue to let the ' +
+            'assistant pick up where it stopped.');
         }
         if (evt.action_executed) {
           appendActionResult(evt.action_executed);

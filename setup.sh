@@ -83,6 +83,11 @@ if [ "$EXTERNAL_INFERENCE" -eq 0 ]; then
   esac
 fi
 
+# tzara-jupyter builds FROM tzara-base, which exists only locally: without this
+# step `up --build` tries to pull it from Docker Hub and fails.
+echo "Building the shared tzara-base image (first run: several minutes)..."
+docker compose --profile build build tzarabase
+
 echo "Building and starting Tzara (docker compose up --build -d)..."
 docker compose up --build -d
 

@@ -139,7 +139,7 @@
     {{ ct.canvas_theme('.canvas-embed-mount') }}
     <script>
     document.addEventListener('DOMContentLoaded', () => {
-        const EMBED_VAULT = {{ vault|default('main', true)|tojson }};
+        const EMBED_VAULT = {{ (vault or default_vault)|tojson }};
         document.querySelectorAll('.canvas-embed-mount[data-canvas-src]').forEach((mount) => {
             window.tzaraMountCanvas(mount, mount.getAttribute('data-canvas-src'), EMBED_VAULT)
                 .catch(() => {

@@ -13,7 +13,7 @@
 
 {% block toc %}{% endblock toc %}
 
-{% set v = vault|default('main', true) %}
+{% set v = vault or home_vault() %}
 
 {% block base_header %}
 <script src="/template/{{theme}}/chat.js"></script>

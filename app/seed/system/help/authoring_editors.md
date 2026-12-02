@@ -72,6 +72,18 @@ This is yours and the LLM never touches it - unlike `Summary`, which is generate
 description: "Rewrite the selection in British spelling."
 ```
 
+### `group`
+
+*default: none (the tool is listed on its own)*
+
+Puts the tool under a group row in the "/" menu - a `Name ›` entry that opens to show its members. Use the name of a built-in group (`Convert`, `Paste`, `Image`, `Copy`) to join it, or any new name to start your own. Case and any leading symbol or emoji are ignored when matching, so `group: convert` joins the built-in "⇄ Convert" and the row keeps its symbol. To give your own group one, start its name with it: `group: "🔤 Spelling"`.
+
+```yaml
+group: "Spelling"
+```
+
+A group that ends up with only one tool in a vault shows that tool directly instead of a group row. Grouping only affects browsing: typing a filter after `/` still finds the tool by its label.
+
 ### `scope`
 
 *default `selection`*

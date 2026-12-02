@@ -47,6 +47,17 @@
   (function () {
     // One request serves every badge on the page, polled so something that
     // breaks while the user sits on a page still surfaces without a reload.
+    // The gap doubles with each poll the user doesn't interact between, and
+    // any activity snaps it back to BASE_MS. Hidden tabs don't poll at all:
+    // the badges aren't visible, and turning visible counts as activity, so
+    // a stale tab refreshes the moment it is shown.
+    const BASE_MS = 60000;
+    const MAX_MS = 24 * 60 * 60000;
+    const GROWTH = 2;           // idle gaps: 1, 2, 4 ... 1024 min, then 24 h
+    let delay = BASE_MS;
+    let lastRun = -Infinity;    // never polled: first wake() fires at once
+    let timer = null;
+
     async function refresh() {
       const badges = document.querySelectorAll('.nav-badge');
       if (!badges.length) return;
@@ -64,8 +75,37 @@
         });
       } catch (e) { /* transient - leave the badges as-is */ }
     }
-    refresh();
-    setInterval(refresh, 60000);
+
+    // Targets lastRun + delay, so resetting delay on wake fires immediately
+    // when the badges are already stale.
+    function schedule() {
+      clearTimeout(timer);
+      timer = null;
+      if (document.hidden) return;
+      timer = setTimeout(tick, Math.max(0, lastRun + delay - Date.now()));
+    }
+
+    async function tick() {
+      lastRun = Date.now();
+      schedule();
+      // Grown after scheduling: this gap uses the current delay, the next one
+      // the grown value, and a wake() during the fetch isn't overwritten.
+      delay = Math.min(delay * GROWTH, MAX_MS);
+      await refresh();
+    }
+
+    function wake() {
+      if (delay === BASE_MS && timer) return;
+      delay = BASE_MS;
+      schedule();
+    }
+
+    // Capture phase so editors that stop propagation still count as activity.
+    ['pointerdown', 'keydown', 'wheel', 'focus'].forEach(function (ev) {
+      window.addEventListener(ev, wake, { capture: true, passive: true });
+    });
+    document.addEventListener('visibilitychange', wake);
+    wake();   // visible: polls now; opened in background: waits until shown
   })();
 </script>
 {%- endmacro %}

@@ -18,6 +18,11 @@ RUN pip install --no-cache-dir \
         jupyterlab \
         ipykernel
 
+# libgomp1: LightGBM's wheel links the system OpenMP runtime (unlike sklearn,
+# xgboost and torch, which vendor private copies the loader can't find).
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN pip install --no-cache-dir \
         mpld3==0.5.12 ipympl plotly numpy pandas matplotlib ipywidgets anywidget \
         scikit-learn seaborn statsmodels yfinance mplfinance tabulate arch \

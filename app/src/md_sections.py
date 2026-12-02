@@ -597,6 +597,19 @@ def delete_section(document: str, section: dict) -> str:
     return _end_document(_join(head, tail))
 
 
+def replace_whole_section(document: str, section: dict, text: str) -> str:
+    """Replace a section entirely - heading line and body - with `text`, seamed
+    by one blank line on each side (see _join)."""
+    head = document[:section_start(document, section)]
+    tail = document[section['content_end']:]
+    return _end_document(_join(_join(head, text.strip()), tail))
+
+
+def append_text(document: str, text: str) -> str:
+    """`text` added at the end of `document`, one blank line between them."""
+    return _end_document(_join(document, text.strip()))
+
+
 def insert_section(document: str, heading: str, body: str, *,
                    reference: dict | None = None,
                    position: str = "after") -> str:
@@ -640,6 +653,16 @@ def iter_unfenced_lines(body: str):
     for n, line in enumerate(lines):
         if n not in fenced:
             yield n, line
+
+
+# A trailing ` ^blockid` marker: Obsidian's block-reference ids.
+_BLOCK_ID_RE = re.compile(r"\s\^([A-Za-z0-9-]+)\s*$")
+
+
+def block_ids(body: str) -> list[str]:
+    """The `^blockid` markers in `body` (outside fences), in order, without `^`."""
+    return [m.group(1) for _, line in iter_unfenced_lines(body)
+            if (m := _BLOCK_ID_RE.search(line))]
 
 
 def extract_block_ref(body: str, block_id: str) -> str | None:

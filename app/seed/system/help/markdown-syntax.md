@@ -69,6 +69,8 @@ To see a full breakdown of everything supported by Tzara, see [complete markdown
 [External link](https://example.com)
 [[Another Page]]              - Obsidian-style wikilink (resolves within the vault)
 [[Another Page|shown text]]   - wikilink with custom display text
+[[Another Page#Heading]]      - link to a heading on another page
+[[#Heading]]                  - link to a heading on this page
 ```
 
 Wikilinks resolve across the whole vault by page name, so you can link to a note
@@ -96,7 +98,9 @@ Up to 3 levels deep.
 ## Images and attachments
 
 ```markdown
-![Alt text](my-diagram.png)
+![Alt text](my-diagram.png)   - path relative to this page's folder
+![[my-diagram.png]]           - found by name anywhere in the vault
+![[my-diagram.png|300]]       - 300px wide (|300x200 sets both sizes)
 ![[embedded-note]]            - includes another page inline (see below)
 ```
 

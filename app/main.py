@@ -7,7 +7,9 @@ import asyncio
 import base64
 import datetime
 import glob
+import importlib.util
 import logging
+import mimetypes
 import os
 import re
 from contextlib import asynccontextmanager
@@ -24,7 +26,7 @@ from jinja2 import ChoiceLoader, Environment, FileSystemLoader
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.staticfiles import NotModifiedResponse
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 # from starlette.requests import Request
 from starlette.responses import (
@@ -36,7 +38,7 @@ from starlette.responses import (
     StreamingResponse,
 
 )
-from starlette.routing import Route, WebSocketRoute
+from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.websockets import WebSocket
 from starlette.concurrency import run_in_threadpool
 
@@ -88,7 +90,7 @@ from src.doc_templates import starter_document
 from src.frontmatter import merged_tags
 from src.doctransform import MarkdownDocTransform
 from src.markdown_extensions import (
-    absolutize_relative_urls, mark_source_lines, source_document,
+    absolutize_relative_urls, mark_source_lines, normalize_anchor, source_document,
 )
 from src.docversioning import MarkdownGitVersioning
 from src.jupyter_client import jupyter_manager, format_execution_message
@@ -252,6 +254,12 @@ def _theme_env() -> Environment:
         # help hub). It is a process-lifetime constant, so a Jinja global beats
         # threading it through each route's context dict.
         env.globals["system_vault"] = SYSTEM_VAULT
+        # Vault fallbacks for templates. `default_vault` is the configured constant,
+        # for pages that always render with a vault (a missing one is a routing bug,
+        # not something to paper over). `home_vault` is a FUNCTION resolving the
+        # existence chain, for pages with no vault context (management, settings).
+        env.globals["default_vault"] = DEFAULT_VAULT
+        env.globals["home_vault"] = vault_registry.home_vault
         # Per-vault start page. The header/footer already have the vault in scope as
         # `v`, so they call this directly and no route has to pass the value along.
         env.globals["vault_default_page"] = vault_registry.vault_default_page
@@ -1074,6 +1082,38 @@ async def history_document(request: Request):
 
 
 # /save/ process document saves
+async def _save_and_version(wikidoc: WikiDoc, content: str, *, version: bool) -> None:
+    """Write ``content`` as ``wikidoc`` the way the editor's Save does, and with
+    ``version`` commit it to the vault's git history."""
+    wikidoc.set_content(content)
+    await asyncio.to_thread(wikidoc.save)
+    if not (USE_GIT_VERSIONING and version):
+        return
+    vault = wikidoc.vault()
+    # The per-vault tracker keys off a path under the vault work tree
+    # (vaults/{vault}/Foo/bar.md). normalized_url_path() is markdown-only and
+    # returns None for .canvas, so build the equivalent path from parsed
+    # components for those. Canvas files are still first-class versioned files.
+    version_path = wikidoc.normalized_url_path()
+    debounce_path = wikidoc.relative_file_path()
+    if version_path is None:
+        version_path = os.path.join(
+            _vault_root(vault), *wikidoc.path_list(), wikidoc.file_name()
+        )
+        debounce_path = os.path.join(
+            *wikidoc.path_list(), wikidoc.file_name()
+        )
+    commit_sha = await asyncio.to_thread(
+        get_version_tracker(vault).save_version,
+        version_path,
+    )
+    # Set debounce key (vault-scoped) so the watcher's git-commit task skips a
+    # duplicate commit for this same write. Single key constructor via
+    # WikiDoc.debounce_key/set_debounce (async wraps the sync primitive).
+    if commit_sha:
+        await asyncio.to_thread(WikiDoc.set_debounce, vault, debounce_path)
+
+
 async def save_document(request: Request):
     # do we really care if this was a POST or GET?
     method = request.method
@@ -1105,6 +1145,9 @@ async def save_document(request: Request):
         rel = wikidoc.relative_file_path()
         found = await asyncio.to_thread(WikiDoc.read_text, vault, rel) if rel else None
         current_hash = WikiDoc.content_hash(found[0]) if found else ""
+        if base_hash == current_hash and found:
+            # Passed the metadata-blind check: keep any tags/summary written since open.
+            updated_markdown = WikiDoc.adopt_machine_fields(updated_markdown, found[0])
         if base_hash != current_hash:
             return JSONResponse(
                 {"status": "conflict",
@@ -1113,8 +1156,7 @@ async def save_document(request: Request):
                 status_code=409,
             )
 
-    wikidoc.set_content(updated_markdown)
-    await asyncio.to_thread(wikidoc.save)
+    await _save_and_version(wikidoc, updated_markdown, version="save_version" in form)
 
     # Auto-save callers (e.g. the canvas editor) post redirect=false so they get
     # a lightweight 204 instead of the 302 that would make the browser re-fetch
@@ -1125,33 +1167,6 @@ async def save_document(request: Request):
         "0",
         "no",
     )
-
-    should_version = "save_version" in form
-
-    if USE_GIT_VERSIONING and should_version:
-        # The per-vault tracker keys off a path under the vault work tree
-        # (vaults/{vault}/Foo/bar.md). normalized_url_path() is markdown-only and
-        # returns None for .canvas, so build the equivalent path from parsed
-        # components for those. Canvas files are still first-class versioned files.
-        version_path = wikidoc.normalized_url_path()
-        debounce_path = wikidoc.relative_file_path()
-        if version_path is None:
-            version_path = os.path.join(
-                _vault_root(vault), *wikidoc.path_list(), wikidoc.file_name()
-            )
-            debounce_path = os.path.join(
-                *wikidoc.path_list(), wikidoc.file_name()
-            )
-        commit_sha = await asyncio.to_thread(
-            get_version_tracker(vault).save_version,
-            version_path,
-        )
-        # Set debounce key (vault-scoped) so the watcher's git-commit task skips a
-        # duplicate commit for this same write. Single key constructor via
-        # WikiDoc.debounce_key/set_debounce (async wraps the sync primitive).
-        if commit_sha:
-            await asyncio.to_thread(WikiDoc.set_debounce, vault, debounce_path)
-
 
     if not should_redirect:
         return PlainTextResponse("", status_code=204)
@@ -1877,7 +1892,7 @@ async def _relay_browser_comm_msg(kernel_conn, payload: dict, sender_ws):
     else:
         buffers = None
     try:
-        await kernel_conn.send_comm_msg(comm_content, buffers=buffers)
+        await kernel_conn.send_browser_comm_msg(comm_content, buffers=buffers)
     except Exception as e:
         # Kernel WS is dead (e.g. idle-culled). Tell the sender so its
         # rendered widget outputs can show a disconnected banner, and
@@ -4203,6 +4218,68 @@ async def link_headings_endpoint(request: Request):
         _link_headings, vault, _link_source_dir(request), target))
 
 
+def _link_for_url(vault: str, source_dir: str, url_path: str, fragment: str) -> dict:
+    """What a pasted URL of this wiki becomes in a page of ``vault``.
+
+    Same vault: {"wikilink": text} - the shortest link text that resolves to the
+    file (the [[ autocomplete's rule) plus any #anchor. Another vault (wikilinks are
+    vault-scoped): {"href", "title"} for a root-absolute markdown link. A heading
+    slug in ``fragment`` maps back to the heading's text; anything else (#page-7,
+    #^block) is kept as written. A URL with no file behind it gives a planned link
+    that creates the page at the URL's path. {"error"} for an unknown vault."""
+    from src import content_ops
+    from src.chunker import _key_segments
+    wd = WikiDoc.from_url_with_vault(url_path)
+    target_vault = wd.vault()
+    if not vault_registry.vault_exists(target_vault):
+        return {"error": f"Unknown vault: {target_vault}"}
+    folder = wd.url_pieces["path"]
+    name = WikiDoc.markdown_page_name(wd.url_pieces)
+    key = f"{folder}/{name}" if folder else name
+    rel = vault_index.resolve("/" + key, "", target_vault)
+    if rel is None:
+        if target_vault != vault:
+            return {"href": content_ops._wiki_href(target_vault, key, quote(fragment, safe="^-_.")),
+                    "title": name}
+        # An unresolved wikilink creates its page in the linking page's folder, so
+        # only a page meant for that folder, whose name links nothing else, goes bare.
+        bare = (_key_segments(folder) == _key_segments(source_dir)
+                and vault_index.resolve(name, source_dir, vault) is None)
+        link = name if bare else "/" + key
+        return {"wikilink": link + (f"#{fragment}" if fragment else "")}
+
+    read = WikiDoc.read_text(target_vault, rel) if rel.lower().endswith(".md") else None
+    anchor = fragment
+    if fragment and read and not fragment.startswith("^"):
+        want = normalize_anchor(fragment)
+        for s in md_sections.parse_sections(read[0]):
+            text = s["heading_text"]
+            # A heading holding link syntax would end the wikilink early: keep the slug.
+            if (s["level"] > 0 and normalize_anchor(text) == want
+                    and not any(c in text for c in "[]|#")):
+                anchor = text
+                break
+
+    if target_vault == vault:
+        _, by_stem = vault_index.get_index(vault)
+        link = shortest_linkpath(rel, source_dir, by_stem=by_stem)
+        return {"wikilink": link + (f"#{anchor}" if anchor else "")}
+    stem = rel.rsplit("/", 1)[-1]
+    stem = stem[:-3] if stem.lower().endswith(".md") else stem
+    title = (WikiDoc.parse_frontmatter(read[0]).get("title") if read else None) or stem
+    return {"href": content_ops._wiki_href(target_vault, rel, quote(fragment, safe="^-_.")),
+            "title": str(title) + (f" § {anchor}" if anchor else "")}
+
+
+# /api/link-for-url?vault=&source=&path=&fragment=
+async def link_for_url_endpoint(request: Request):
+    vault = _request_vault(request)
+    q = request.query_params
+    result = await asyncio.to_thread(
+        _link_for_url, vault, _link_source_dir(request), q.get("path", ""), q.get("fragment", ""))
+    return JSONResponse(result, status_code=404 if "error" in result else 200)
+
+
 # /api/markdown/
 async def markdown_convert(request: Request):
     # This is for the preview button
@@ -4260,9 +4337,9 @@ async def upload_file_streaming(request: Request):
     CHUNK_SIZE = 1024 * 1024
     # UPLOAD_DIR = Path("wiki")
 
-    document_name = form["document_name"]  # is from file_path in edit
+    document_name = form.get("document_name")  # is from file_path in edit
     if not document_name:
-        return JSONResponse({"error": "document path not specified"}, status_code=500)
+        return JSONResponse({"error": "document path not specified"}, status_code=400)
 
     # document_name is the vault-explicit display path; recover the vault so the upload
     # lands in the right vault's working tree (and folder, alongside the document).
@@ -4281,12 +4358,30 @@ async def upload_file_streaming(request: Request):
     except ValueError:
         return JSONResponse({"error": "Invalid file path"}, status_code=400)
 
+    # Humans don't write into VCS/editor control dirs (agents are gated the same way).
+    from src.write_gate import RESERVED_CONTROL_DIRS
+    if any(seg.lower() in RESERVED_CONTROL_DIRS for seg in wd.path_list()):
+        return JSONResponse({"error": "Invalid file path"}, status_code=400)
+
     file_path = Path(file_path)
+
+    # Pasted images all arrive with generated names; the client opts in to keep
+    # an existing attachment instead of replacing it. Plain uploads still overwrite
+    # so re-uploading an updated data file replaces it.
+    if str(form.get("no_overwrite", "")) == "1":
+        stem, suffix, n = file_path.stem, file_path.suffix, 0
+        while file_path.exists():
+            n += 1
+            file_path = file_path.with_name(f"{stem}-{n}{suffix}")
+        filename = file_path.name
 
     total_size = 0
 
     # Stream file in chunks
     try:
+        # The document (and its folders) may not exist yet: it is created on first
+        # save, but attachments can arrive earlier. validate_path above bounds this.
+        os.makedirs(file_path.parent, exist_ok=True)
         async with aiofiles.open(file_path, "wb") as f:
             while chunk := await file.read(CHUNK_SIZE):
                 total_size += len(chunk)
@@ -4519,6 +4614,7 @@ async def edit_assist_endpoint(request: Request):
     selection_start = data.get("selection_start")
     selection_end = data.get("selection_end")
     instruction = data.get("instruction", "") or ""
+    clipboard = data.get("clipboard", "") or ""
 
     if not command_id:
         return JSONResponse({"error": "Missing command"}, status_code=400)
@@ -4541,9 +4637,201 @@ async def edit_assist_endpoint(request: Request):
         llm_mgr, command_id, before, selection, after, frontmatter, path,
         content=content, cursor_offset=cursor_offset,
         selection_start=selection_start, selection_end=selection_end,
-        vault=vault, instruction=instruction,
+        vault=vault, instruction=instruction, clipboard=clipboard,
     )
     return StreamingResponse(gen, media_type="text/event-stream")
+
+
+# Characters a page name can't carry, dropped from a suggested destination.
+_PAGE_NAME_UNSAFE_RE = re.compile(r'[\\/:*?"<>|#^\[\]]+')
+
+
+async def edit_move_section_endpoint(request: Request):
+    """POST /api/edit/move-section {vault, source, content, cursor, destination?,
+    dry_run?}: move the section at ``cursor`` in the editor's ``content`` (page
+    ``source``, vault-relative and extension-less) to the end of ``destination``,
+    a new or existing page (content_ops.plan_section_move).
+
+    dry_run -> {heading, suggested, referrer_count}. Otherwise the destination and
+    the pages linking to the section are written and {source_text, dest, dest_url,
+    referrers_updated, links_updated} returned: the source page is NOT written - the
+    editor owns it, and applies source_text as an unsaved edit."""
+    from src import content_ops, md_sections
+    from src.write_gate import RESERVED_CONTROL_DIRS
+    data = await request.json()
+    vault = str(data.get("vault") or "")
+    if not vault_registry.vault_exists(vault):
+        return JSONResponse({"error": f"Unknown vault: {vault}"}, status_code=404)
+    if vault_registry.is_system_vault(vault):
+        return JSONResponse({"error": "System pages can't be changed."}, status_code=403)
+    source = str(data.get("source") or "").strip("/")
+    content = str(data.get("content") or "")
+    try:
+        cursor = int(data.get("cursor") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "cursor must be a number"}, status_code=400)
+    src_doc = WikiDoc("/wiki/" + source, vault=vault).relative_file_path() if source else None
+    if not src_doc:
+        return JSONResponse({"error": "Unknown source page"}, status_code=400)
+
+    section = md_sections.section_at(content, cursor)
+    if section is None or section["level"] == 0:
+        return JSONResponse({"error": "Put the caret in a section with a heading to move it."},
+                            status_code=400)
+    name = " ".join(_PAGE_NAME_UNSAFE_RE.sub(" ", section["heading_text"]).split()) or "Section"
+    src_dir = content_ops._dir(src_doc)
+    suggested = f"{src_dir}/{name}" if src_dir else name
+    destination = str(data.get("destination") or "").strip().strip("/") or suggested
+    dest_wd = WikiDoc("/wiki/" + destination, vault=vault)
+    dest_rel = dest_wd.relative_file_path()
+    if not dest_rel or not dest_rel.endswith(".md"):
+        return JSONResponse({"error": "The destination must be a page."}, status_code=400)
+    if dest_rel.split("/")[0] in RESERVED_CONTROL_DIRS:
+        return JSONResponse({"error": f"{dest_rel.split('/')[0]} is a reserved folder."},
+                            status_code=400)
+
+    def plan():
+        read = WikiDoc.read_text(vault, dest_rel)
+        referrers = {}
+        for rel in content_ops.anchored_referrers(vault, src_doc):
+            if rel in (src_doc, dest_rel):
+                continue
+            pair = WikiDoc.read_text(vault, rel)
+            if pair is not None:
+                referrers[rel] = pair[0]
+        paths, _ = vault_index.get_index(vault)
+        by_stem = content_ops._by_stem(list(paths) + ([] if dest_rel in paths else [dest_rel]))
+        return content_ops.plan_section_move(content, cursor, src_doc, dest_rel, by_stem,
+                                             read[0] if read else None, referrers)
+
+    try:
+        result = await asyncio.to_thread(plan)
+    except content_ops.SectionMoveError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    if data.get("dry_run"):
+        return JSONResponse({"heading": result["heading"], "suggested": suggested,
+                             "referrer_count": len(result["referrers"])})
+
+    # The destination first: if it can't be written, nothing else is.
+    await _save_and_version(dest_wd, result["dest_text"], version=True)
+    written = await asyncio.to_thread(content_ops.write_referrers, vault, result["referrers"])
+    return JSONResponse({
+        "source_text": result["source_text"],
+        "dest": dest_rel,
+        "dest_url": "/" + dest_wd.display_url_path(),
+        "referrers_updated": written,
+        "links_updated": result["links_updated"],
+    })
+
+
+# Text pasted by the editor is a selection, not a document: far below this.
+_REBASE_MAX_CHARS = 1_000_000
+
+
+async def edit_rebase_links_endpoint(request: Request):
+    """POST /api/edit/rebase-links {text, from_vault, from_source, vault, source} ->
+    {text, rewritten}: text copied from one page with its links rewritten to reach
+    the same files from another (content_ops.rebase_links). Sources are
+    vault-relative, extension-less paths, as in #editor-container[data-source]."""
+    from src import content_ops
+    data = await request.json()
+    text = str(data.get("text") or "")
+    from_vault, vault = str(data.get("from_vault") or ""), str(data.get("vault") or "")
+    for v in (from_vault, vault):
+        if not vault_registry.vault_exists(v):
+            return JSONResponse({"error": f"Unknown vault: {v}"}, status_code=404)
+    if len(text) > _REBASE_MAX_CHARS:
+        return JSONResponse({"error": "Pasted text is too long"}, status_code=413)
+    new_text, n = await asyncio.to_thread(
+        content_ops.rebase_links, text, from_vault, str(data.get("from_source") or ""),
+        vault, str(data.get("source") or ""))
+    return JSONResponse({"text": new_text, "rewritten": n})
+
+
+async def edit_describe_image_endpoint(request: Request):
+    """POST /api/edit/describe-image {image_b64, mime, mode?} -> SSE of {status}
+    lines, then one {description, name} (mode "describe", the default) or {markdown}
+    (mode "transcribe"), or {error}. The editor sends a DOWNSCALED copy: the OCR
+    model needs far less than a full screenshot, and the original is what gets
+    saved. `name` is the model's suggested file name stem (may be null)."""
+    import base64
+    import binascii
+    from src import doc_ingest
+    data = await request.json()
+    mime = str(data.get("mime") or "")
+    mode = str(data.get("mode") or "describe")
+    if mode not in ("describe", "transcribe"):
+        return JSONResponse({"error": f"Unknown mode: {mode}"}, status_code=400)
+    try:
+        blob = base64.b64decode(data.get("image_b64") or "", validate=True)
+    except (binascii.Error, ValueError):
+        return JSONResponse({"error": "image_b64 is not valid base64"}, status_code=400)
+    if not blob:
+        return JSONResponse({"error": "No image provided"}, status_code=400)
+    if len(blob) > doc_ingest.NOTE_IMAGE_MAX_BYTES:
+        return JSONResponse({"error": f"Image is too large to {mode}"}, status_code=413)
+
+    async def events():
+        async for event in doc_ingest.describe_image_events(
+                blob, mime, llm_mgr.model if llm_mgr else LLM_MODEL, mode):
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
+async def edit_embed_image_endpoint(request: Request):
+    """GET /api/edit/embed-image?document_name=&target=[&wiki=1] -> the image bytes
+    an embed in that document points at, for the editor to downscale and send to
+    describe-image (to describe or transcribe). `target` is the embed target as written: ![](img/a.png) is
+    page-relative (a leading / is the vault root); with wiki=1, ![[a.png]] resolves
+    Obsidian-style (vault_index.resolve, nearest match wins)."""
+    import posixpath
+    from starlette.responses import Response
+    from src import doc_ingest, vault_index
+
+    # The model's formats, plus BMP, which the editor re-encodes as PNG first.
+    mimes = {**doc_ingest.DESCRIBABLE_EXT, "bmp": "image/bmp"}
+
+    document_name = request.query_params.get("document_name")
+    wiki = request.query_params.get("wiki") == "1"
+    target = (request.query_params.get("target") or "").strip()
+    if not wiki:
+        target = unquote(target.strip("<>"))
+    if not document_name or not target:
+        return JSONResponse({"error": "document_name and target are required"},
+                            status_code=400)
+    if "://" in target or target.startswith("data:"):
+        return JSONResponse({"error": "Only images in this vault can be read"},
+                            status_code=400)
+    ext = target.rsplit(".", 1)[-1].lower() if "." in target else ""
+    mime = mimes.get(ext)
+    if not mime:
+        return JSONResponse({"error": f"Can't read .{ext or '?'} images "
+                                      f"({', '.join(mimes)} only)"}, status_code=415)
+
+    wd = WikiDoc.from_url_with_vault(str(document_name))
+    vault = wd.vault()
+    if not vault_registry.vault_exists(vault):
+        return JSONResponse({"error": f"Unknown vault: {vault}"}, status_code=404)
+    source_dir = "/".join(wd.path_list())
+
+    def load() -> bytes | None:
+        if wiki:
+            rel = vault_index.resolve(target, source_dir, vault)
+        else:
+            rel = posixpath.normpath(posixpath.join(source_dir, target))
+        if not rel:
+            return None
+        try:
+            return WikiDoc.read_bytes(vault, rel.lstrip("/"),
+                                      max_bytes=doc_ingest.NOTE_IMAGE_MAX_BYTES)
+        except ValueError:
+            return None     # traversal out of the vault, or oversized
+
+    blob = await asyncio.to_thread(load)
+    if blob is None:
+        return JSONResponse({"error": "Image not found in this vault"}, status_code=404)
+    return Response(blob, media_type=mime)
 
 
 async def edit_commands_endpoint(request: Request):
@@ -4580,6 +4868,27 @@ async def edit_section_range_endpoint(request: Request):
     if section is None:
         return JSONResponse({"error": "no section at the caret"}, status_code=404)
     return JSONResponse(section)
+
+
+async def edit_section_link_endpoint(request: Request):
+    """POST /api/edit/section-link {document_name, content, cursor} - the URL of
+    the section at the caret, for the "/" menu's Copy › Link to this section.
+    Uses the live buffer, so an unsaved heading still gets the right anchor."""
+    from src import edit_assist
+    data = await request.json()
+    document_name = data.get("document_name")
+    content, cursor = data.get("content"), data.get("cursor")
+    if not (isinstance(document_name, str) and isinstance(content, str)
+            and isinstance(cursor, int)):
+        return JSONResponse(
+            {"error": "document_name (string), content (string) and cursor (int) are required"},
+            status_code=400)
+    if not vault_registry.vault_exists(WikiDoc.from_url_with_vault(document_name).vault()):
+        return JSONResponse({"error": "unknown vault"}, status_code=400)
+    link = edit_assist.section_link(document_name, content, cursor)
+    if link is None:
+        return JSONResponse({"error": "not a markdown page"}, status_code=400)
+    return JSONResponse(link)
 
 
 async def related_documents_endpoint(request: Request):
@@ -5291,8 +5600,27 @@ async def delete_example_task(request: Request):
 
 
 ####################################################################################
+def _fontawesome_mounts():
+    """Font Awesome Free (the `fontawesomefree` uv dependency) for ipywidgets
+    `icon` names. Only its css/ and webfonts/ are exposed; the stylesheets
+    reach the fonts as ../webfonts/. Without the package there is no mount and
+    widget icons simply do not render."""
+    spec = importlib.util.find_spec("fontawesomefree")
+    if spec is None or not spec.origin:
+        return []
+    root = os.path.join(os.path.dirname(spec.origin), "static", "fontawesomefree")
+    # The container's mimetypes table has no .woff2 entry (would be text/plain).
+    mimetypes.add_type("font/woff2", ".woff2")
+    return [
+        Mount(f"/fontawesome/{sub}", app=StaticFiles(directory=os.path.join(root, sub)))
+        for sub in ("css", "webfonts")
+        if os.path.isdir(os.path.join(root, sub))
+    ]
+
+
 routes = [
     Route("/health", endpoint=health_endpoint, methods=["GET"]),
+    *_fontawesome_mounts(),
     WebSocketRoute("/ws/run_jupyter", jupyter_websocket_endpoint),
     
     Route("/test/example/start", endpoint=start_example_task, methods=["GET"]),
@@ -5330,6 +5658,7 @@ routes = [
     Route("/api/images", endpoint=list_images_endpoint, methods=["GET"]),
     Route("/api/link-targets", endpoint=link_targets_endpoint, methods=["GET"]),
     Route("/api/link-headings", endpoint=link_headings_endpoint, methods=["GET"]),
+    Route("/api/link-for-url", endpoint=link_for_url_endpoint, methods=["GET"]),
     Route("/api/vaults", endpoint=list_vaults_endpoint, methods=["GET"]),
     # ----------------------------------------------------------------------
     Route("/api/chat/confirm", endpoint=chat_confirm_endpoint, methods=["POST"]),
@@ -5338,7 +5667,12 @@ routes = [
     Route("/api/chat/", endpoint=chat_endpoint, methods=["POST"]),
     Route("/api/edit/assist", endpoint=edit_assist_endpoint, methods=["POST"]),
     Route("/api/edit/commands", endpoint=edit_commands_endpoint, methods=["GET"]),
+    Route("/api/edit/describe-image", endpoint=edit_describe_image_endpoint, methods=["POST"]),
+    Route("/api/edit/embed-image", endpoint=edit_embed_image_endpoint, methods=["GET"]),
+    Route("/api/edit/rebase-links", endpoint=edit_rebase_links_endpoint, methods=["POST"]),
+    Route("/api/edit/move-section", endpoint=edit_move_section_endpoint, methods=["POST"]),
     Route("/api/edit/section-range", endpoint=edit_section_range_endpoint, methods=["POST"]),
+    Route("/api/edit/section-link", endpoint=edit_section_link_endpoint, methods=["POST"]),
     # Route(
     #     "/api/ponder/", endpoint=ponder_document, methods=["POST", "GET"]
     # ),  # chat or ponder? 

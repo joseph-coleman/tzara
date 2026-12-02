@@ -19,7 +19,7 @@
     <input type="checkbox" id="menu-toggle" class="menu-toggle">
     <label for="menu-toggle" class="hamburger">&#9776;</label>
     
-    {% set v = vault|default('main', true) %}
+    {% set v = vault or home_vault() %}
     {# Start page name is per-vault (.tzara/config.json `default_page`); `v` is
         already in scope, so resolve it here rather than have every route pass it. #}
     {% set home = vault_default_page(v) %}

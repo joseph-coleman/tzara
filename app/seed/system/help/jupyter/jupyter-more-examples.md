@@ -64,25 +64,35 @@ Two libraries, partial support.
 
 ## ipywidgets
 
-Support is **not** complete - styling in particular is just not available - but the interactivity largely is, so you can create some interactive pages if so desired.  See <https://ipywidgets.readthedocs.io/en/latest/> for more information, and bring some of that stuff into your Jupyter notebooks if you haven't already!
+Most of ipywidgets works, both the interactivity and the look: two-way syncing between the page and Python, `Output` widget capture, layout and style settings, button and bar colors, icons and tooltips.  See <https://ipywidgets.readthedocs.io/en/latest/> for more information, and bring some of that stuff into your Jupyter notebooks if you haven't already!
 
 What's supported:
 
 | Group | Widgets |
 |-------|---------|
-| Selection | `Dropdown`, `RadioButtons`, `Select`, `SelectMultiple`, `ToggleButtons`, `SelectionSlider`, `Combobox` |
+| Selection | `Dropdown`, `RadioButtons`, `Select`, `SelectMultiple`, `ToggleButtons`, `SelectionSlider`, `SelectionRangeSlider`, `Combobox` |
 | Numeric | `IntSlider`, `FloatSlider`, `IntRangeSlider`, `FloatRangeSlider`, `FloatLogSlider`, `IntText`, `FloatText`, `BoundedIntText`, `BoundedFloatText` |
 | Progress | `IntProgress`, `FloatProgress` |
 | Boolean | `Checkbox`, `ToggleButton`, `Valid` |
 | Text | `Text`, `Textarea`, `Password`, `Label`, `HTML`, `HTMLMath` |
-| Pickers | `DatePicker`, `TimePicker`, `ColorPicker` |
-| Containers | `VBox`, `HBox`, `GridBox`, `Tab`, `Accordion`, `Stack` |
+| Pickers | `DatePicker`, `TimePicker`, `DatetimePicker`, `NaiveDatetimePicker`, `ColorPicker` |
+| Containers | `Box`, `VBox`, `HBox`, `GridBox`, `Tab`, `Accordion`, `Stack` |
 | Media | `Image`, `Audio`, `Video` |
+| Tags  | `TagsInput`, `ColorsInput`, `FloatsInput`, `IntsInput`|
 | Other | `Button`, `Output`, `Play`, `FileUpload` |
 
-`jslink` and `jsdlink` work as well.  The big cell below exercises most of these.
+`jslink`, `jsdlink`, `interact` and `interact_manual` work as well.  The one widget that isn't supported is `Controller` (game controllers).
+
+A few things worth knowing:
+
+* Slider readouts are editable: click the number, type a value, and press Enter.
+* Math in widget text (descriptions, `Label`, `HTMLMath`) is written `\(...\)` for inline and `\[...\]` for display math.  `$...$` is deliberately **not** recognized in widgets, so a price like `$5` stays plain text.  Use raw strings such as `r"\(x^2\)"` so Python leaves the backslashes alone.
+* Icons are [Font Awesome 6](https://fontawesome.com/search?ic=free) names without the `fa-` prefix, such as `icon="check"`.
+
+The big cell below exercises most of these.
 
 ```jupyter
+import datetime
 import ipywidgets as widgets
 from IPython.display import display, HTML
 
@@ -115,7 +125,7 @@ select = widgets.Select(
 )
 display(select)
 
-# SelectMultiple
+# SelectMultiple (Ctrl/Shift-click to pick several)
 select_multi = widgets.SelectMultiple(
     options=["Red", "Green", "Blue", "Yellow"],
     value=["Red", "Blue"],
@@ -124,7 +134,7 @@ select_multi = widgets.SelectMultiple(
 )
 display(select_multi)
 
-# ToggleButtons
+# ToggleButtons (tooltips show on hover)
 toggle_btns = widgets.ToggleButtons(
     options=["Slow", "Medium", "Fast"],
     description="Speed:",
@@ -141,16 +151,26 @@ sel_slider = widgets.SelectionSlider(
 )
 display(sel_slider)
 
-# Combobox
+# SelectionRangeSlider - a range over any list of options
+dates = [datetime.date(2026, i, 1) for i in range(1, 13)]
+selection_range = widgets.SelectionRangeSlider(
+    options=[(d.strftime("%b"), d) for d in dates],
+    index=(0, 11),
+    description="Months:",
+)
+display(selection_range)
+
+# Combobox - text with suggestions; ensure_option=True only accepts listed
+# options (other text is underlined in red and not sent to Python)
 combo = widgets.Combobox(
     placeholder="Type or pick...",
     options=["PostgreSQL", "MySQL", "SQLite", "Redis"],
     description="Database:",
-    ensure_option=False,
+    ensure_option=True,
 )
 display(combo)
 
-# Dropdown (already supported - for comparison)
+# Dropdown
 dropdown = widgets.Dropdown(
     options=["Option A", "Option B", "Option C"],
     value="Option B",
@@ -163,6 +183,10 @@ display(dropdown)
 # 2. NUMERIC WIDGETS
 # ============================================================
 section("Numeric Widgets")
+
+# IntText / FloatText (no bounds)
+display(widgets.IntText(value=42, description="Int Text:"))
+display(widgets.FloatText(value=2.5, step=0.1, description="Float Text:"))
 
 # BoundedIntText
 bounded_int = widgets.BoundedIntText(
@@ -215,10 +239,27 @@ log_slider = widgets.FloatLogSlider(
 )
 display(log_slider)
 
-# IntSlider (already supported - for comparison)
+# IntSlider - click the number on the right to type a value
 int_slider = widgets.IntSlider(value=50, min=0, max=100, description="Int Slider:")
 display(int_slider)
 
+# readout_format takes Python-style format specs, here a percentage
+percent = widgets.FloatSlider(value=0.25, min=0, max=1, step=0.01, readout_format=".0%", description="Percent:")
+display(percent)
+
+vertical_slider = widgets.FloatSlider(
+    value=7.5,
+    min=0,
+    max=10.0,
+    step=0.1,
+    description='Test:',
+    disabled=False,
+    continuous_update=False,
+    orientation='vertical',
+    readout=True,
+    readout_format='.1f',
+)
+display(vertical_slider)
 
 # ============================================================
 # 3. TEXT WIDGETS
@@ -233,13 +274,20 @@ password = widgets.Password(
 )
 display(password)
 
-# Text (already supported - for comparison)
+# Text
 text = widgets.Text(value="Hello", description="Text:")
 display(text)
 
-# Textarea (already supported - for comparison)
+# Textarea
 textarea = widgets.Textarea(value="Line 1\nLine 2", description="Textarea:", rows=3)
 display(textarea)
+
+# Label and HTMLMath typeset math written with \( \) and \[ \]
+display(widgets.Label(value=r"Energy: \(E = mc^2\)"))
+display(widgets.HTMLMath(value=r"Inline \(\sqrt{x^2 + y^2}\) and display math: \[\int_0^1 x^2\,dx = \frac{1}{3}\]"))
+
+# HTML renders markup as-is
+display(widgets.HTML(value="<span style='color: tomato'>Styled</span> <b>HTML</b>", description="HTML:"))
 
 
 # ============================================================
@@ -258,6 +306,11 @@ time_picker = widgets.TimePicker(
     description="Pick a time:",
 )
 display(time_picker)
+
+# DatetimePicker (timezone-aware, shown in your local time) and
+# NaiveDatetimePicker (plain wall-clock time)
+display(widgets.DatetimePicker(description="Meeting:"))
+display(widgets.NaiveDatetimePicker(description="Wall clock:"))
 
 # ColorPicker
 color_picker = widgets.ColorPicker(
@@ -312,26 +365,27 @@ for style in ["success", "info", "warning", "danger", ""]:
 # ============================================================
 section("Boolean & Validation")
 
-# Valid
+# Valid - the readout text (default "Invalid") shows only when value is False
 valid_ok = widgets.Valid(value=True, description="Check passed")
 display(valid_ok)
 
-valid_fail = widgets.Valid(value=False, description="Check failed")
+valid_fail = widgets.Valid(value=False, description="Check failed", readout="Too short")
 display(valid_fail)
 
-# Checkbox (already supported)
+# Checkbox (indent=False drops the empty label column on the left)
 cb = widgets.Checkbox(value=True, description="Agree to terms")
 display(cb)
+display(widgets.Checkbox(value=False, description="Not indented", indent=False))
 
-# ToggleButton (already supported)
-toggle = widgets.ToggleButton(value=False, description="Dark Mode")
+# ToggleButton
+toggle = widgets.ToggleButton(value=False, description="Dark Mode", icon="moon")
 display(toggle)
 
 
 # ============================================================
-# 7. FILE UPLOAD (UI only - transfer deferred)
+# 7. FILE UPLOAD
 # ============================================================
-section("File Upload (UI stub)")
+section("File Upload")
 
 upload = widgets.FileUpload(
     accept=".txt,.csv",
@@ -339,7 +393,7 @@ upload = widgets.FileUpload(
     description="Upload files",
 )
 display(upload)
-display(HTML("<em>Note: File selection works, but file transfer to kernel requires backend support.</em>"))
+display(HTML("<em>Picked files are sent to the kernel; see File upload further down this page for reading them.</em>"))
 
 
 # ============================================================
@@ -347,12 +401,14 @@ display(HTML("<em>Note: File selection works, but file transfer to kernel requir
 # ============================================================
 section("Play / Animation")
 
+# repeat=True loops at the end; the loop button toggles it (show_repeat=False hides it)
 play = widgets.Play(
     value=0,
     min=0,
     max=100,
     step=1,
     interval=200,
+    repeat=True,
     description="Animate:",
 )
 slider_linked = widgets.IntSlider(description="Value:")
@@ -406,7 +462,7 @@ widgets.jslink((stack_dropdown, "index"), (stack, "selected_index"))
 display(stack_dropdown)
 display(stack)
 
-# VBox / HBox (already supported - nested example)
+# VBox / HBox (nested)
 display(HTML("<b>Nested VBox/HBox:</b>"))
 nested = widgets.VBox([
     widgets.HBox([
@@ -414,15 +470,23 @@ nested = widgets.VBox([
         widgets.IntSlider(description="B:"),
     ]),
     widgets.HBox([
-        widgets.Button(description="OK"),
-        widgets.Button(description="Cancel"),
+        widgets.Button(description="OK", icon="check"),
+        widgets.Button(description="Cancel", icon="x"),
     ]),
 ])
 display(nested)
 
+# GridBox - CSS grid layout
+display(HTML("<b>GridBox:</b>"))
+grid = widgets.GridBox(
+    [widgets.Button(description=f"Cell {i}", layout=widgets.Layout(width="auto")) for i in range(1, 7)],
+    layout=widgets.Layout(grid_template_columns="repeat(3, 1fr)", grid_gap="4px", width="60%"),
+)
+display(grid)
+
 
 # ============================================================
-# 10. IMAGE / VIDEO / AUDIO (require binary buffer support)
+# 10. IMAGE / VIDEO / AUDIO
 # ============================================================
 section("Media Widgets")
 
@@ -472,7 +536,44 @@ display(HTML("<em>Video widget works the same way - pass video bytes with format
 
 
 # ============================================================
-# 11. INTERACTIVE CALLBACK TEST
+# 11. TAGS
+# ============================================================
+
+section("Tag Widgets")
+
+tags = widgets.TagsInput(
+    value=['cheese', 'ketchup'],
+    allowed_tags=['cheese', 'ketchup', 'tomatoes', 'lettuce', 'patty', 'mayo', 'mustard', 'pickles', 'onion'],
+    allow_duplicates=False, 
+    description='Toppings'
+)
+display(tags)
+
+color_tags = widgets.ColorsInput(
+    value=['red', '#2f6d30'],
+    # allowed_tags=['red', 'blue', 'green'],
+    # allow_duplicates=False
+)
+display(color_tags)
+
+
+floatsinput = widgets.FloatsInput(
+    value=[1.3, 4.56, 78.90],
+    tag_style='info',
+    format = '.2f'
+)
+display(floatsinput)
+
+intsinput = widgets.IntsInput(
+    value=[1, 4, 3243],
+    min=0,
+    max=1000000,
+    format='$,d'
+)
+display(intsinput)
+
+# ============================================================
+# 12. INTERACTIVE CALLBACK TEST
 # ============================================================
 section("Interactive Callback Test")
 
@@ -496,6 +597,42 @@ color_test.observe(on_change, names="value")
 display(widgets.VBox([slider_test, radio_test, color_test, output]))
 
 print("\nAll widget tests rendered!")
+```
+
+### Styling
+
+`layout=` takes CSS box properties (sizes, borders, margins, padding, flex and grid settings), and `style=` takes per-widget looks such as colors, fonts and the description width.
+
+```jupyter
+import ipywidgets as widgets
+from IPython.display import display
+
+# layout: CSS box properties
+display(widgets.IntSlider(description="Wide:", layout=widgets.Layout(width="90%")))
+display(widgets.Text(value="dashed border", description="Boxed:",
+                     layout=widgets.Layout(border="2px dashed gray", padding="4px", width="50%")))
+
+# style: description_width="initial" keeps a long description from being cut off
+display(widgets.FloatSlider(description="A rather long description:",
+                            style={"description_width": "initial", "handle_color": "orange"}))
+
+# button_style picks a theme color; tooltip shows on hover
+display(widgets.HBox([
+    widgets.Button(description=s or "default", button_style=s, icon=i, tooltip=f"button_style={s!r}")
+    for s, i in [("", "circle"), ("primary", "star"), ("success", "check"),
+                 ("info", "info"), ("warning", "triangle-exclamation"), ("danger", "trash")]
+]))
+display(widgets.Button(description="Custom colors", icon="gear",
+                       style={"button_color": "lightseagreen", "text_color": "white", "font_weight": "bold"}))
+
+# bar_color overrides bar_style; box_style frames a container
+display(widgets.IntProgress(value=65, description="Custom bar:", style={"bar_color": "maroon"}))
+display(widgets.VBox([widgets.Label("A VBox with box_style='warning'")],
+                     box_style="warning", layout=widgets.Layout(padding="6px")))
+
+# HTML and math in descriptions
+display(widgets.Checkbox(description=r"<b>Bold</b> option with \(\alpha > 0\)", description_allow_html=True))
+display(widgets.FloatSlider(description=r"\(\sigma^2\)", value=1.5, max=5))
 ```
 
 ### ipywidgets interactivity
@@ -530,7 +667,71 @@ display(HTML("<b>They're the same!</b>"))
 display(widgets.VBox([my_slider]))
 ```
 
+### Reacting to changes
+
+`observe` calls a Python function whenever a widget's value changes, and that function can update other widgets.  Here the city list depends on the country, and the summary updates when you press Enter in the note (`continuous_update=False`) rather than on every keystroke.
+
+```jupyter
+import ipywidgets as widgets
+from IPython.display import display
+
+cities = {"France": ["Paris", "Lyon", "Marseille"], "Japan": ["Tokyo", "Osaka", "Kyoto"], "Peru": ["Lima", "Cusco"]}
+country = widgets.Dropdown(options=list(cities), value=None, description="Country:")  # None = blank choice
+city = widgets.Dropdown(description="City:", disabled=True)
+note = widgets.Text(description="Note:", placeholder="type, then press Enter", continuous_update=False)
+summary = widgets.HTML()
+
+def on_country(change):
+    city.options = cities[change.new]  # the page's list follows
+    city.disabled = False
+
+def on_any(change):
+    summary.value = f"<b>{city.value or '...'}</b>, {country.value or '...'}: {note.value or '(no note)'}"
+
+country.observe(on_country, names="value")
+for w in (country, city, note):
+    w.observe(on_any, names="value")
+display(country, city, note, summary)
+```
+
+### interact
+
+`interact` builds controls from a function's arguments and reruns the function whenever one changes, redrawing its output in place.  A `(min, max)` or `(min, max, step)` tuple becomes a slider, a list becomes a dropdown, `True`/`False` a checkbox, and a string a text box.
+
+```jupyter
+%matplotlib inline
+# inline = a static image per redraw (the interactive backend would add a new figure each time)
+import matplotlib.pyplot as plt
+import numpy as np
+from ipywidgets import interact
+
+@interact(freq=(1, 10), phase=(0.0, 6.3, 0.1), color=["tab:blue", "tab:orange", "tab:green"], grid=True)
+def wave(freq=2, phase=0.0, color="tab:blue", grid=True):
+    x = np.linspace(0, 2 * np.pi, 400)
+    plt.figure(figsize=(6, 2.5))
+    plt.plot(x, np.sin(freq * x + phase), color=color)
+    plt.grid(grid)
+    plt.show()
+```
+
+`interact_manual` adds a button and runs the function only when it's clicked, which suits slow functions.
+
+```jupyter
+import time
+from ipywidgets import interact_manual
+
+@interact_manual(n=(1, 30), label="primes")
+def count_primes(n=10, label="primes"):
+    time.sleep(1)  # pretend this is expensive
+    limit = n * 10
+    primes = [p for p in range(2, limit) if all(p % d for d in range(2, int(p ** 0.5) + 1))]
+    print(f"{len(primes)} {label} below {limit}: {primes}")
+```
+
 ### output widgets
+
+Anything printed or displayed inside `with out:` goes to the `Output` widget instead of the cell.
+
 ```jupyter
 from IPython.display import HTML, display
 import ipywidgets as widgets
@@ -548,6 +749,25 @@ btn.on_click(on_click)
 display(btn, out)
 ```
 
+`@out.capture()` does the same for a whole function, which suits callbacks; errors land in the widget too, so they aren't lost.  `clear_output=True` replaces the previous output instead of appending to it.
+
+```jupyter
+import ipywidgets as widgets
+from IPython.display import display
+
+log = widgets.Output(layout=widgets.Layout(border="1px solid gray", padding="4px", min_height="3em"))
+
+@log.capture(clear_output=True, wait=True)
+def on_step(change):
+    print(f"step is now {change.new}")
+    if change.new == 13:
+        raise ValueError("13 is unlucky")
+
+step = widgets.IntSlider(description="Step:", max=20)
+step.observe(on_step, names="value")
+display(step, log)
+```
+
 
 ## Anywidgets
 
@@ -558,7 +778,7 @@ See <https://anywidget.dev/> for details and examples. These are demos from thei
 
 ```jupyter 
 # should already be available
-pip install ipywidgets
+pip install anywidget
 ```
 
 ```jupyter
@@ -673,7 +893,7 @@ plt.show()
 
 ## Matplotlib Interactive
 
-This one might be a little buggy.  Matplotlib is regenerating a PNG image on each redraw, and that's contributing to this being a bit choppy, especially when compared to the plotly.
+This one might be a little buggy.  Matplotlib is regenerating a PNG image on each redraw, and that's contributing to this being a bit choppy, especially when compared to the plotly.  Keyboard shortcuts work; click the plot and press `g` to cycle gridlines.
 
 ```jupyter
 %matplotlib widget

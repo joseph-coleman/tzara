@@ -31,8 +31,8 @@ Pages are viewed in your web browser, styled however you like.  You can click on
 
 | Shortcut  | Action |
 |:---------:|--------|
-| Ctrl-E | Edit a page. |
-| Ctrl-P | Opens the command palette.  You can type a page name to navigate to it, or new page name to create it.  You can also type `>` for commands: the page's links and buttons, such as Save and Preview on the edit page, each listed with its keyboard shortcut. Type `@` to switch vaults. |
+| Ctrl+E | Edit a page. |
+| Ctrl+P | Opens the command palette.  You can type a page name to navigate to it, or new page name to create it.  You can also type `>` for commands: the page's links and buttons, such as Save and Preview on the edit page, each listed with its keyboard shortcut. Type `@` to switch vaults. |
 
 
 ## Editing
@@ -59,22 +59,64 @@ If you inject anything into your document you'll get prompted with a confirmatio
 
 You can always undo with Ctrl+Z.  The editor is using [Codemirror 6](https://codemirror.net/) which is really nice. 
 
+### Pasting
+
+Pasting does a little more than insert text, and the extras are opt-in: plain `Ctrl+V` stays an ordinary paste except for URLs and images, and `Ctrl+Shift+V` is the "smart" version.
+
+| You paste | `Ctrl+V` | `Ctrl+Shift+V` |
+|-----------|----------|----------------|
+| A URL | A markdown link, `[https://...](https://...)`. With text selected, the selection becomes the link text: `[your words](https://...)`. | The link with the page's own title, plus a short summary of the page as a blockquote under it. |
+| A URL of a page in this wiki | A wikilink, as `[[` would write it: `[[Page#Heading]]`. With text selected, the selection becomes its alias: `[[Page|your words]]`. A page that doesn't exist yet gets a link that creates it at that address. A page in another vault becomes a markdown link to it. | The same as `Ctrl+V`. |
+| An image | Saved beside the page as an attachment, with the embed inserted at the caret. | Described by the OCR model, saved under a name the model suggests (like `quarterly-revenue-chart.png`), and embedded with its description as a blockquote under it. |
+| Text copied from another page in the editor | Pasted with its links fixed, so they still reach the same pages and images from here (for example `![](chart.png)` becomes `![](../chart.png)`). | Links fixed the same way, then reformatted as other text. |
+| Other text | Pasted as is. | Reformatted as markdown (headings, lists, tables, code). The model is told to change only the formatting, so check the result before accepting it. |
+
+A few things to expect:
+
+* **Text and URL results are a proposal.** They appear as ghost text where you pasted. `Tab` or `Enter` accepts it, `Esc` rejects it, same as the "/" menu.
+* **Images keep going while you type.** A spinner next to the pasted spot says what the model is doing. Keep writing; the embed and its description land at the spot you pasted, wherever it has moved to. The saved file is your original image, not the shrunken copy the model looked at.
+* **Failures leave a red note, never a lost image.** If there is no OCR model, or it can't be reached, the image is still saved (as `pasted-<date>-<time>.png`) and the note says why. Click the note to dismiss it.
+* **Some pages can't be summarized.** Sites that block automated visitors answer with a "checking your browser" page instead of the real one. You get a message instead of a summary of that.
+* **`Ctrl+Shift+V` on an image asks the browser for clipboard access.** Chrome asks once and remembers; Firefox shows a small "Paste" button each time. Plain `Ctrl+V` of an image never asks.
+* **Pasted images never replace a file.** If a pasted image ends up with the name of one already there, it gets a `-1`, `-2` suffix. (Files you drag in or upload still replace a file of the same name.)
+* **Copied links follow the text.** Links that point at your own pages and images are rewritten only when they would break where you paste them, and a link to a page that doesn't exist yet is left as you wrote it. Text pasted into a page in another vault gets links back to the original vault. Links inside code blocks are never changed.
+* Image descriptions and transcriptions use the same OCR model that [converts documents](ocr.md); set it up there.
+
+The "/" menu has the same tools for when you'd rather pick than remember a shortcut:
+
+* **Smart Paste** does what `Ctrl+Shift+V` does, reading the clipboard itself.
+* **Smart Paste w/ Summary** is the same, except pasted text is replaced by a summary of it. Long text is summarized in sections, so it can take a while, and the spinner says which part it is on.
+* **Move Section to Page...** moves the section the caret is in (its heading, text and any subsections) to the end of another page, or to a new one, and leaves `![[Page#Heading]]` in its place, so this page still shows it. Links in other pages to that section's headings and blocks are updated to point at its new home. The change to the source page is an ordinary edit: undo it with `Ctrl+Z`, or Save to keep it.
+* **Describe Image at Cursor** puts a description under an image that is **already in the page**. Put the caret on the line with the image and pick it; if the line has several images, it uses the one nearest the caret. It works on `![alt](path)` and `![[name]]` images (png, jpg, gif and webp) and leaves the file itself alone.
+* **Transcribe Image at Cursor** works the same way, but writes out what the image *says* instead of describing it: a screenshot of a table becomes a markdown table, code or a terminal becomes a code block, and an error dialog or a page of text becomes plain text. A title in the image comes out **bold** rather than as a heading, so it doesn't split your page into a new section. It is an ordinary edit, so check it against the image and undo with `Ctrl+Z` if it's wrong.
+
+### Copying
+
+`Ctrl+C` copies the markdown as written, and pasting it into another page here fixes its links (see above). The "/" menu's **⧉ Copy** group copies other things, all based on where the caret is, without changing the page:
+
+* **Link to this section** copies the web address of the section the caret is in (or of the page, above the first heading). Pasted into a page here it becomes a wikilink, `[[Page#Heading]]`, written for the page you paste it into; pasted anywhere else (email, chat, a document) it is an ordinary link.
+* **Table as TSV** copies the table the caret is in so a spreadsheet pastes it into cells (Excel, Google Sheets, or `pandas.read_clipboard()`). Formatting in the cells is dropped: `**bold**` comes out as `bold`, and a link as its text.
+* **Table as CSV** is the same table as comma-separated text, for a `.csv` file or code.
+* **Code block contents** copies the code inside the fenced block the caret is in, without the fence lines around it.
+
 ### Keyboard Shortcuts
 
 When editing a document, you have the following keyboard shortcuts available. Selected text gets wrapped with the markdown characters accordingly. 
 
 | Shortcut | Format | Result |
 |:--------:|:------:|--------|
-| Ctrl-B | `**bold**` | **bold** |
-| Ctrl-I | `*italic*` | *italic* |
-| Ctrl-Shift-X | `~~strike~~` | ~~strike~~ |
-| Ctrl-Shift-H | `==highlight==` | ==highlight== |
-| Ctrl-E | `` `code` `` | `code` |
-| Ctrl-K | `[[help]]` | [[help]], on empty selection opens autocomplete |
-| Ctrl-S |  | Saves the document. |
-| Ctrl-Z |  | Undo |
-| Ctrl-F |  | Open "Find" / "Replace" | 
-| /  or Ctrl-Shift-/ |  | Opens Editor Tool menu |
+| Ctrl+B | `**bold**` | **bold** |
+| Ctrl+I | `*italic*` | *italic* |
+| Ctrl+Shift+X | `~~strike~~` | ~~strike~~ |
+| Ctrl+Shift+H | `==highlight==` | ==highlight== |
+| Ctrl+E | `` `code` `` | `code` |
+| Ctrl+K | `[[help]]` | [[help]], on empty selection opens autocomplete |
+| Ctrl+S |  | Saves the document. |
+| Ctrl+V |  | Paste. A URL becomes a link and an image becomes an attachment, see [Pasting](#pasting) |
+| Ctrl+Shift+V |  | Smart paste: summarize a URL, describe an image, or reformat text |
+| Ctrl+Z |  | Undo |
+| Ctrl+F |  | Open "Find" / "Replace" | 
+| /  or Ctrl+Shift+/ |  | Opens Editor Tool menu |
 
 ## Document conversation
 

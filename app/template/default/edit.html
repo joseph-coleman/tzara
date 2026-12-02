@@ -20,6 +20,9 @@
     <script src="/template/{{theme}}/edit_assist.js"></script>
     <script src="/template/{{theme}}/wikilink_complete.js"></script>
     <script src="/template/{{theme}}/edit_keys.js"></script>
+    <script src="/template/{{theme}}/edit_paste.js"></script>
+    <script src="/template/{{theme}}/edit_move.js"></script>
+    <script src="/template/{{theme}}/edit_copy.js"></script>
     <script src="/template/{{theme}}/edit_draft.js"></script>
     <script src="/template/{{theme}}/side_pane.js"></script>
     {# A .canvas in the side pane: the same read-only view and theme bridge as an
@@ -526,6 +529,7 @@
                     diffCompartment.of([]),
                     ...(window.EditAssist ? window.EditAssist.extension() : []),
                     ...(window.EditKeys ? window.EditKeys.extension() : []),
+                    ...(window.EditPaste ? window.EditPaste.extension() : []),
                     ...(draft ? [draft.extension] : []),
                     ...(sidePane ? [sidePane.extension] : []),
                     ...(window.WikilinkComplete
@@ -717,8 +721,15 @@
         const banner = document.getElementById("edit_banner");
 
         // actions are [label, onClick, command?]; command names the button in the
-        // Mod-P palette and defaults to the label.
-        function showBanner(message, actions, tone) {
+        // Mod-P palette and defaults to the label. timeoutMs hides it again (a
+        // passing confirmation); the generation check keeps an older timer from
+        // hiding whatever banner replaced it.
+        let bannerGeneration = 0;
+        function showBanner(message, actions, tone, timeoutMs) {
+            const generation = ++bannerGeneration;
+            if (timeoutMs) {
+                setTimeout(() => { if (generation === bannerGeneration) hideBanner(); }, timeoutMs);
+            }
             const text = document.createElement("span");
             text.textContent = message;
             banner.replaceChildren(text, ...actions.map(([label, onClick, command]) => {
@@ -737,6 +748,9 @@
             banner.hidden = true;
             banner.replaceChildren();
         }
+
+        // For editor scripts that report outcomes here (edit_move.js).
+        window.EditBanner = { show: showBanner, hide: hideBanner };
 
         const dismiss = ["Dismiss", hideBanner, "Dismiss notice"];
         // A reload re-reads the page from disk; say so when it costs this tab's edits.
@@ -901,7 +915,7 @@
         {% if staged %}
         Review: {{title}}
         {% elif document_mode == "edit" %}
-        Edit: <a href="/wiki/{{ vault|default('main', true) }}/{% if page_path %}{{page_path}}/{% endif %}{{page_name}}{% if doc_query_string %}?{{ doc_query_string }}{% endif %}">{{title}} </a>
+        Edit: <a href="/wiki/{{ vault or default_vault }}/{% if page_path %}{{page_path}}/{% endif %}{{page_name}}{% if doc_query_string %}?{{ doc_query_string }}{% endif %}">{{title}} </a>
         {% elif document_mode == "create" %}
         Create: {{title}}
         {% endif %}

@@ -16,12 +16,12 @@ Summary: This agent shows how to create a custom tool with python and then instr
 You write a daily astronomy page from NASA's Astronomy Picture of the Day (APOD).
 
 Process:
-1. Call fetch_apod once. It returns JSON with title, date, explanation, url, hdurl, and media_type.
+1. Call fetch_apod once. It returns JSON with title, date, explanation, hdurl, and media_type.
 2. Then write the page as your FINAL message.
 
 Page format — output ONLY the markdown page, no preamble, no code fences:
 - `## <title> (<date>)`
-- If media_type is "image": the image embedded as `![<title>](<url>)` (use hdurl only if url is missing). If it is a video, link it instead: `[Watch today's video](<url>)`.
+- If media_type is "image": the image embedded as `![<title>](<hdurl>)`. If it is a video, link it instead: `[Watch today's video](<url>)`.
 - The explanation text as one or two paragraphs.
 - A credit line: `*Image credit: NASA APOD*`
 - If media_type is "image": a link to the high definition image as `[High Resolution](<hdurl>)`. 
@@ -36,11 +36,11 @@ def fetch_apod() -> str:
     import json
     import urllib.request
     with urllib.request.urlopen(
-            "https://api.nasa.gov/planetary/apod?api_key=DEMO_KEY",
+            "https://science.nasa.gov/wp-json/wp/v2/apod-basic/?api_key=DEMO_KEY",
             timeout=30) as resp:
         d = json.load(resp)
-    keep = ("title", "date", "explanation", "url", "hdurl", "media_type")
-    return json.dumps({k: d.get(k) for k in keep})
+    keep = ("title", "date", "explanation", "hdurl", "media_type")
+    return json.dumps({k: d[0].get(k) for k in keep})
 ```
 
 # Kickoff

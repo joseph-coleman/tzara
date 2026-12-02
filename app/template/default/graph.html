@@ -134,7 +134,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // The vault this graph is scoped to (main.py passes it per request). Node
     // hrefs are already absolute /wiki/{vault}/ links baked in by graph_canvas,
     // but resolveFile / the /api/markdown/ <base> still need it to stay in-vault.
-    const VAULT = {{ vault|default('main', true)|tojson }};
+    const VAULT = {{ (vault or default_vault)|tojson }};
 
     // Draggable but NOT editable: `readOnly` bulk-disables every edit perm,
     // then we re-enable only `dragNode` so the user can rearrange nodes (no

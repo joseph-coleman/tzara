@@ -121,7 +121,9 @@ def extract_wikilinks(text):
     """
     text_without_embeds = re.sub(md_syntax.EMBED_RE, "",
                                  md_syntax.without_code_or_math(text))
-    return md_syntax.findall_outside_code(md_syntax.WIKILINK_RE, text_without_embeds)
+    # [[#Heading]] links within its own page: no target page, so no edge.
+    return [t for t in md_syntax.findall_outside_code(md_syntax.WIKILINK_RE, text_without_embeds)
+            if t.split("#", 1)[0].strip()]
 
 
 def md_link_page_target(target):

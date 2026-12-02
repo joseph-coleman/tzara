@@ -175,8 +175,14 @@ class MarkdownDocTransform(DocTransform):
                 visited=frozenset({self.wd.relative_file_path()}),
             )
         if format_code:
-            #print("Hey, looks like format_code is True!!!!!")
-            all_extensions = all_extensions + ["codehilite"]
+            # Highlight-only render (/api/markdown/code/): the fragment is the
+            # display code of an existing cell or plain block, so it must never
+            # be re-wrapped as an executable cell (e.g. ```python when python is
+            # in EXECUTABLE_CODE_LANGUAGES).
+            all_extensions = [
+                ext for ext in all_extensions
+                if not isinstance(ext, JupyterCellExtension)
+            ] + ["codehilite"]
 
         md = markdown.Markdown(
             extensions=all_extensions,
@@ -223,6 +229,11 @@ def _build_wiki_extensions(vault, path, depth, visited):
         ),
         # CSV/TSV/PDF preview embeds (![[data.csv]], ![[report.pdf]]).
         FileEmbedExtension(
+            vault=vault, current_path=path, resolve_callback=resolve,
+        ),
+        # Image embeds (![[img.png]]) resolved vault-globally. Same registry name as
+        # the unbound one in MD_EXTENSIONS, which this replaces.
+        ImageEmbedExtension(
             vault=vault, current_path=path, resolve_callback=resolve,
         ),
         # Ingested pages: `<!-- page N -->` expands to page N of `Source:`.

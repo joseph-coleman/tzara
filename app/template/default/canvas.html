@@ -28,7 +28,7 @@
 // markdown edit form uses as document_name, e.g. "wiki/Foo/bar.canvas").
 const DOC_NAME = {{ doc_name|tojson }};
 // The vault this canvas lives in -- scopes the file/image pickers and /raw links.
-const VAULT = {{ vault|default('main', true)|tojson }};
+const VAULT = {{ (vault or default_vault)|tojson }};
 
 document.addEventListener('DOMContentLoaded', () => {
     const data = JSON.parse(document.getElementById('canvas_data').textContent);

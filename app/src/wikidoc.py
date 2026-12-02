@@ -31,7 +31,10 @@ from config import (  # DIRECTORY_AS_MD_FILE_LINK,; HIDE_DOT_DIRECTORY,
 from src import timefmt
 from src.chunker import normalize_separators, separator_rank, wikilink_key
 from src.frontmatter import (
+    AUTOTAGS_KEY,
+    METADATA_UPDATED_KEY,
     METADATA_UPDATED_LABEL,
+    metadata_generation_enabled,
     UPDATED_ANCHORS,
     UPDATED_KEY,
     UPDATED_LABEL,
@@ -625,11 +628,60 @@ class WikiDoc:
         eol = "\r\n" if "\r\n" in raw else "\n"
         return raw.replace("\r\n", "\n"), eol
 
+    # Frontmatter keys the metadata task owns when GenerateMetadata is on. A write to
+    # them is not an edit the user needs to reconcile, so the stale-save hash ignores
+    # them (see content_hash) and a save re-applies the disk values (adopt_machine_fields).
+    _MACHINE_KEYS = {AUTOTAGS_KEY: "AutoTags", "summary": "Summary",
+                     METADATA_UPDATED_KEY: METADATA_UPDATED_LABEL}
+
+    @staticmethod
+    def _drop_machine_keys(lf: str) -> str:
+        """LF text with the machine-owned frontmatter entries (and the block-list items
+        of a multi-line value) removed. Text without a frontmatter block is unchanged."""
+        span = WikiDoc._frontmatter_span(lf)
+        if span is None:
+            return lf
+        start, close = span
+        kept, skipping = [], False
+        for line in lf[start:close].split("\n"):
+            if skipping and re.match(r"^\s+-\s+", line):
+                continue
+            skipping = line.partition(":")[0].strip().lower() in WikiDoc._MACHINE_KEYS
+            if not skipping:
+                kept.append(line)
+        return lf[:start] + "\n".join(kept) + lf[close:]
+
     @staticmethod
     def content_hash(text: str) -> str:
         """sha256 of LF-normalized document text - the identity a stale-write check
-        compares, so a CRLF file and its LF browser round-trip hash the same."""
-        return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+        compares, so a CRLF file and its LF browser round-trip hash the same.
+
+        Machine-owned metadata (AutoTags/Summary/MetadataUpdated) is excluded while the
+        page has GenerateMetadata on, so the background task rewriting them is not seen
+        as a competing edit. With it off those keys are the user's and stay in the hash."""
+        lf = text.replace("\r\n", "\n")
+        if metadata_generation_enabled(WikiDoc.parse_frontmatter(lf)):
+            lf = WikiDoc._drop_machine_keys(lf)
+        return hashlib.sha256(lf.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def adopt_machine_fields(incoming: str, disk: str) -> str:
+        """`incoming` (an editor save) with the machine-owned metadata taken from `disk`,
+        so a save that passed the metadata-blind hash check does not roll back tags or a
+        summary written since the editor opened. No-op unless both sides have
+        GenerateMetadata on. Returns LF text."""
+        incoming = incoming.replace("\r\n", "\n")
+        disk = disk.replace("\r\n", "\n")
+        disk_fm = WikiDoc.parse_frontmatter(disk)
+        if not (metadata_generation_enabled(disk_fm)
+                and metadata_generation_enabled(WikiDoc.parse_frontmatter(incoming))):
+            return incoming
+        for key, label in WikiDoc._MACHINE_KEYS.items():
+            value = disk_fm.get(key)
+            if value:
+                incoming = WikiDoc.set_frontmatter_field(
+                    incoming, label, value, drop_block_list=True)
+        return incoming
 
     @staticmethod
     def disk_hash(vault_id: str, rel: str) -> str:
@@ -719,6 +771,19 @@ class WikiDoc:
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
         with open(abs_path, "wb") as f:
             f.write(data)
+
+    @staticmethod
+    def read_bytes(vault_id: str, rel: str, max_bytes: int | None = None) -> bytes | None:
+        """Traversal-checked binary read, the sibling of write_bytes. None when the
+        file is absent. With `max_bytes`, a larger file raises ValueError before
+        any of it is read."""
+        abs_path = WikiDoc._abs_checked(vault_id, rel)
+        if not os.path.isfile(abs_path):
+            return None
+        if max_bytes is not None and os.path.getsize(abs_path) > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} bytes")
+        with open(abs_path, "rb") as f:
+            return f.read()
 
     @staticmethod
     def set_debounce(vault_id: str, rel: str) -> None:

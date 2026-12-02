@@ -25,4 +25,5 @@ dependencies = [
     "watchdog>=6.0.0",
     "ollama>=0.6.1",
     "networkx>=3.6.1",
+    "fontawesomefree==6.6.0",
 ]

@@ -100,6 +100,7 @@ class EditorToolDef:
     slug: str
     label: str = ""
     description: str = ""            # richer menu tooltip (distinct from the short `label`)
+    group: str = ""                  # "/" menu group; joins a built-in group of the same name (case-insensitive)
     # The range the tool operates on. A caret IS a zero-width selection, so all
     # three scopes share one geometry (see AssistContext / the injected `editor`
     # object): `before` is the text preceding the range, `after` follows it, and
@@ -165,6 +166,7 @@ def parse_editor_file(slug: str, content: str) -> EditorToolDef:
 
     d.label = unquote(fm.get("label", "")) or slug
     d.description = unquote(fm.get("description", ""))
+    d.group = unquote(fm.get("group", "")).strip()
 
     max_iter_raw = fm.get("max_iterations", "").strip()
     if max_iter_raw:

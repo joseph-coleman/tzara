@@ -138,7 +138,7 @@
       }
       #idx-toast.idx-toast-show { opacity: 0.96; }
     </style>
-    <script>window.WIKI_VAULT = {{ vault|default('main', true)|tojson }};</script>
+    <script>window.WIKI_VAULT = {{ (vault or default_vault)|tojson }};</script>
     <script src="/template/{{theme}}/index.js"></script>
     {% endif %}
 
@@ -156,7 +156,7 @@
     {% endif %}
 
     {% if title %}
-    <p id="pagetitle"><a href="/edit/{{ vault|default('main', true) }}/{% if page_path %}{{page_path}}/{% endif %}{{page_name}}{% if doc_query_string %}?{{ doc_query_string }}{% endif %}">{{title}}</a></p>
+    <p id="pagetitle"><a href="/edit/{{ vault or default_vault }}/{% if page_path %}{{page_path}}/{% endif %}{{page_name}}{% if doc_query_string %}?{{ doc_query_string }}{% endif %}">{{title}}</a></p>
     {% endif %}
     {% if unlinked_title %}
     <p id="pagetitle">{{unlinked_title}}</p>

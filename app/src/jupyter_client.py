@@ -8,8 +8,10 @@ import asyncio
 import base64
 import json
 import struct
+import time
 import uuid
 from datetime import datetime, timezone
+from html import escape as _html_escape
 
 import httpx
 import websockets
@@ -57,6 +59,79 @@ def serialize_binary_message(msg: dict, buffers) -> bytes:
 
 JUPYTER_HOST = "http://jupyter:8888"  # Hostname defined in docker-compose
 JUPYTER_WS = "ws://jupyter:8888"
+
+WIDGET_VIEW_MIME = "application/vnd.jupyter.widget-view+json"
+
+# iopub types an ipywidgets Output captures. `with out:` sets the widget's synced
+# msg_id to the current request; output parented by that request belongs to the
+# widget, not the cell.
+_CAPTURABLE_OUTPUT_TYPES = frozenset(
+    {"stream", "display_data", "execute_result", "error", "clear_output"})
+
+# Coalescing window for publishing captured output (bounds the update rate of a
+# chatty `with out:` loop).
+_OUTPUT_SYNC_DELAY = 0.05
+
+# Callback output is attributed to its widget by comm_msg msg_id; only recent
+# entries matter, so the map is bounded.
+_COMM_ORIGIN_LIMIT = 10000
+
+# A browser state update in flight longer than this stops holding back newer
+# ones (its idle may never come, e.g. the kernel restarted).
+_SYNC_STALE_AFTER = 5.0
+
+
+class _OutputCapture:
+    """Server-side frontend for one ipywidgets Output: folds captured iopub
+    messages into nbformat `outputs`, the same contract as JupyterLab's
+    OutputModel (merged streams, clear_output(wait=True) deferred)."""
+
+    __slots__ = ("msg_id", "seq", "outputs", "clear_pending")
+
+    def __init__(self, state: dict):
+        self.msg_id = state.get("msg_id") or ""
+        self.seq = 0
+        self.outputs = list(state.get("outputs") or [])
+        self.clear_pending = False
+
+    def apply(self, msg_type: str, content: dict) -> bool:
+        """Fold one captured message in; True when `outputs` changed."""
+        if msg_type == "clear_output":
+            if content.get("wait"):
+                self.clear_pending = True
+                return False
+            self.clear_pending = False
+            changed = bool(self.outputs)
+            self.outputs = []
+            return changed
+        if self.clear_pending:
+            self.outputs = []
+            self.clear_pending = False
+        if msg_type == "stream":
+            name = content.get("name", "stdout")
+            text = content.get("text", "")
+            last = self.outputs[-1] if self.outputs else None
+            if last and last.get("output_type") == "stream" and last.get("name") == name:
+                self.outputs[-1] = {**last, "text": last.get("text", "") + text}
+            else:
+                self.outputs.append({"output_type": "stream", "name": name, "text": text})
+        elif msg_type == "error":
+            self.outputs.append({
+                "output_type": "error",
+                "ename": content.get("ename", ""),
+                "evalue": content.get("evalue", ""),
+                "traceback": content.get("traceback", []),
+            })
+        else:
+            out = {
+                "output_type": msg_type,
+                "data": content.get("data", {}),
+                "metadata": content.get("metadata", {}),
+            }
+            if msg_type == "execute_result":
+                out["execution_count"] = content.get("execution_count")
+            self.outputs.append(out)
+        return True
 
 # Body of the `wiki` client injected into each freshly spawned kernel so cell
 # code can query this vault's index (search / related / tagged / backlinks /
@@ -203,6 +278,20 @@ class KernelConnection:
         # still shows the uploaded bytes.
         self._widget_buffer_snapshot: dict[str, dict[tuple, str]] = {}
 
+        # Output widgets by comm_id. This connection is their frontend: it
+        # captures by msg_id and publishes `outputs` (_capture_output).
+        self._output_widgets: dict[str, _OutputCapture] = {}
+        self._output_seq = 0
+        self._outputs_dirty: set[str] = set()
+        self._outputs_flush_task: asyncio.Task | None = None
+
+        # Browser state updates: at most one in flight per comm until the
+        # kernel reports idle for it; newer state merges into a buffer
+        # (send_browser_comm_msg).
+        self._sync_inflight: dict[str, tuple[str, float]] = {}  # comm_id -> (msg_id, sent_at)
+        self._sync_inflight_ids: dict[str, str] = {}  # msg_id -> comm_id
+        self._sync_buffered: dict[str, dict] = {}  # comm_id -> merged state
+
     async def connect(self):
         """Establish persistent WebSocket to Jupyter kernel."""
         ws_url = f"{self._ws_base}/api/kernels/{self.kernel_id}/channels"
@@ -220,23 +309,34 @@ class KernelConnection:
                 msg_type = msg.get("msg_type")
                 parent_msg_id = msg.get("parent_header", {}).get("msg_id")
 
+                if (msg_type == "status" and parent_msg_id in self._sync_inflight_ids
+                        and (msg.get("content") or {}).get("execution_state") == "idle"):
+                    try:
+                        await self._release_sync(parent_msg_id)
+                    except Exception as e:
+                        print(f"Buffered widget update failed: {e}")
+                        await self._broadcast_kernel_dead("comm_msg_failed")
+
+                # Output inside `with out:` belongs to that Output widget; it
+                # must reach neither the cell nor the callback's cell.
+                if (msg_type in _CAPTURABLE_OUTPUT_TYPES
+                        and self._capture_output(msg, parent_msg_id)):
+                    continue
+
+                pending = bool(parent_msg_id) and parent_msg_id in self._pending_executions
+
                 # Route execution results to the specific execution queue
-                if parent_msg_id and parent_msg_id in self._pending_executions:
+                if pending:
                     await self._pending_executions[parent_msg_id].put(msg)
 
-                # Route comm messages to all browser subscribers
                 if msg_type in ("comm_open", "comm_msg", "comm_close"):
-                    await self._broadcast_to_browsers(msg)
-
-                # Capture comm_open for late-joiner replay; clean up on close
-                if msg_type == "comm_open":
-                    comm_id = msg.get("content", {}).get("comm_id", "")
-                    if comm_id:
-                        self._comm_opens[comm_id] = msg
-                elif msg_type == "comm_close":
-                    comm_id = msg.get("content", {}).get("comm_id", "")
-                    self._comm_opens.pop(comm_id, None)
-                    self._widget_state_snapshot.pop(comm_id, None)
+                    self._track_comm(msg)
+                    # echo_update only confirms state a browser already sent
+                    # (browsers ignore it); for an Output it repeats the whole
+                    # outputs list on every sync.
+                    data = msg.get("content", {}).get("data") or {}
+                    if data.get("method") != "echo_update":
+                        await self._broadcast_to_browsers(msg)
 
                 # Forward output from widget callbacks to browsers.
                 # These are stream/display messages whose parent is NOT a
@@ -247,7 +347,7 @@ class KernelConnection:
                     "stream", "display_data", "execute_result",
                     "error", "update_display_data", "clear_output",
                 ):
-                    if not (parent_msg_id and parent_msg_id in self._pending_executions):
+                    if not pending:
                         source_comm_id = self._comm_msg_origins.get(
                             parent_msg_id, ""
                         )
@@ -297,32 +397,18 @@ class KernelConnection:
             ]
         payload = json.dumps(payload_dict)
         dead = set()
-        for browser_ws in self._browser_subscribers:
+        # Snapshot the set: subscribe/unsubscribe and the Output flush task can
+        # run while a send is awaited.
+        for browser_ws in list(self._browser_subscribers):
             try:
                 await browser_ws.send_text(payload)
             except Exception:
                 dead.add(browser_ws)
         self._browser_subscribers -= dead
 
-    async def echo_comm_msg_to_others(self, content: dict, sender_ws, buffers_base64=None):
-        """Broadcast a browser comm_msg as a kernel_msg to all other subscribers.
-
-        When buffers_base64 is provided, each buffer is forwarded to other
-        browsers and (for state updates with buffer_paths) snapshotted so
-        that late-joiners can be replayed the same binary values.
-        """
-        data = content.get("data", {}) or {}
-        comm_id = content.get("comm_id", "")
-        if data.get("method") == "update" and comm_id:
-            snapshot = self._widget_state_snapshot.setdefault(comm_id, {})
-            snapshot.update(data.get("state", {}))
-            buffer_paths = data.get("buffer_paths") or []
-            if buffers_base64 and buffer_paths:
-                buf_snap = self._widget_buffer_snapshot.setdefault(comm_id, {})
-                for path, b64 in zip(buffer_paths, buffers_base64):
-                    buf_snap[tuple(path)] = b64
-
-        synthetic_msg = {
+    def _synthetic_comm_msg(self, content: dict) -> dict:
+        """A comm_msg shaped like kernel iopub, for state this server publishes."""
+        return {
             "msg_type": "comm_msg",
             "header": {
                 "msg_id": uuid.uuid4().hex,
@@ -334,12 +420,122 @@ class KernelConnection:
             "metadata": {},
             "content": content,
         }
-        payload_dict = {"kernel_msg": synthetic_msg}
+
+    def _snapshot_update(self, comm_id: str, state: dict, buffer_paths, buffers_b64):
+        """Fold a state update (kernel- or browser-originated) into the
+        late-joiner replay snapshot."""
+        self._widget_state_snapshot.setdefault(comm_id, {}).update(state)
+        buf_snap = self._widget_buffer_snapshot.get(comm_id)
+        if buf_snap:
+            # A key rewritten in this update must not replay its old bytes.
+            for path in [p for p in buf_snap if p and p[0] in state]:
+                del buf_snap[path]
+        if buffers_b64 and buffer_paths:
+            buf_snap = self._widget_buffer_snapshot.setdefault(comm_id, {})
+            for path, b64 in zip(buffer_paths, buffers_b64):
+                buf_snap[tuple(path)] = b64
+
+    def _track_comm(self, msg: dict):
+        """Keep replay state and the Output-widget registry current for one
+        kernel comm message."""
+        msg_type = msg.get("msg_type")
+        content = msg.get("content", {})
+        comm_id = content.get("comm_id", "")
+        if not comm_id:
+            return
+        data = content.get("data") or {}
+        if msg_type == "comm_open":
+            self._comm_opens[comm_id] = msg
+            state = data.get("state") or {}
+            if state.get("_model_name") == "OutputModel":
+                self._output_widgets[comm_id] = _OutputCapture(state)
+        elif msg_type == "comm_close":
+            self._comm_opens.pop(comm_id, None)
+            self._widget_state_snapshot.pop(comm_id, None)
+            self._widget_buffer_snapshot.pop(comm_id, None)
+            self._output_widgets.pop(comm_id, None)
+            self._outputs_dirty.discard(comm_id)
+        elif data.get("method") == "update":
+            state = data.get("state") or {}
+            buffers_b64 = [
+                base64.b64encode(buf).decode("ascii") for buf in msg.get("buffers") or []
+            ]
+            self._snapshot_update(comm_id, state, data.get("buffer_paths") or [], buffers_b64)
+            capture = self._output_widgets.get(comm_id)
+            if capture is not None:
+                if "msg_id" in state:
+                    capture.msg_id = state["msg_id"] or ""
+                    self._output_seq += 1
+                    capture.seq = self._output_seq
+                if "outputs" in state:
+                    # Kernel writes (append_stdout, outputs = ...) replace the
+                    # list wholesale, as in JupyterLab.
+                    capture.outputs = list(state["outputs"] or [])
+                    capture.clear_pending = False
+                    self._outputs_dirty.discard(comm_id)
+
+    def _capture_output(self, msg: dict, parent_msg_id) -> bool:
+        """Fold an output message into the Output widget capturing its parent
+        request, if one is. The most recently entered Output wins, so nested
+        `with a: with b:` lands in b until b exits."""
+        if not parent_msg_id or not self._output_widgets:
+            return False
+        best = None
+        for comm_id, capture in self._output_widgets.items():
+            if capture.msg_id == parent_msg_id and (best is None or capture.seq > best[1].seq):
+                best = (comm_id, capture)
+        if best is None:
+            return False
+        target_id, target = best
+        if target.apply(msg.get("msg_type", ""), msg.get("content") or {}):
+            self._outputs_dirty.add(target_id)
+            if self._outputs_flush_task is None or self._outputs_flush_task.done():
+                self._outputs_flush_task = asyncio.create_task(self._flush_outputs())
+        return True
+
+    async def _flush_outputs(self):
+        """Publish captured output: browsers render from it, and the kernel's
+        `out.outputs` reflects it (the sync JupyterLab's OutputModel does)."""
+        while self._outputs_dirty:
+            await asyncio.sleep(_OUTPUT_SYNC_DELAY)
+            dirty, self._outputs_dirty = self._outputs_dirty, set()
+            for comm_id in dirty:
+                capture = self._output_widgets.get(comm_id)
+                if capture is None:
+                    continue
+                state = {"outputs": list(capture.outputs)}
+                self._snapshot_update(comm_id, state, [], [])
+                content = {
+                    "comm_id": comm_id,
+                    "data": {"method": "update", "state": state, "buffer_paths": []},
+                }
+                await self._broadcast_to_browsers(self._synthetic_comm_msg(content))
+                try:
+                    await self.send_comm_msg(content)
+                except Exception as e:
+                    print(f"Output widget sync to kernel failed: {e}")
+                    return
+
+    async def echo_comm_msg_to_others(self, content: dict, sender_ws, buffers_base64=None):
+        """Broadcast a browser comm_msg as a kernel_msg to all other subscribers.
+
+        When buffers_base64 is provided, each buffer is forwarded to other
+        browsers and (for state updates with buffer_paths) snapshotted so
+        that late-joiners can be replayed the same binary values.
+        """
+        data = content.get("data", {}) or {}
+        comm_id = content.get("comm_id", "")
+        if data.get("method") == "update" and comm_id:
+            self._snapshot_update(
+                comm_id, data.get("state", {}), data.get("buffer_paths") or [],
+                buffers_base64)
+
+        payload_dict = {"kernel_msg": self._synthetic_comm_msg(content)}
         if buffers_base64:
             payload_dict["buffers_base64"] = buffers_base64
         payload = json.dumps(payload_dict)
         dead = set()
-        for browser_ws in self._browser_subscribers:
+        for browser_ws in list(self._browser_subscribers):
             if browser_ws is sender_ws:
                 continue
             try:
@@ -367,25 +563,14 @@ class KernelConnection:
             buf_snap = self._widget_buffer_snapshot.get(comm_id, {})
             buffer_paths = [list(p) for p in buf_snap.keys()]
             buffers_base64 = [buf_snap[tuple(p)] for p in buffer_paths]
-            synthetic_msg = {
-                "msg_type": "comm_msg",
-                "header": {
-                    "msg_id": uuid.uuid4().hex,
-                    "msg_type": "comm_msg",
-                    "session": self._session_id,
-                    "date": datetime.now(timezone.utc).isoformat(),
+            synthetic_msg = self._synthetic_comm_msg({
+                "comm_id": comm_id,
+                "data": {
+                    "method": "update",
+                    "state": state,
+                    "buffer_paths": buffer_paths,
                 },
-                "parent_header": {},
-                "metadata": {},
-                "content": {
-                    "comm_id": comm_id,
-                    "data": {
-                        "method": "update",
-                        "state": state,
-                        "buffer_paths": buffer_paths,
-                    },
-                },
-            }
+            })
             payload_dict = {"kernel_msg": synthetic_msg}
             if buffers_base64:
                 payload_dict["buffers_base64"] = buffers_base64
@@ -432,19 +617,23 @@ class KernelConnection:
             raise
         return msg_id, queue
 
-    async def send_comm_msg(self, content: dict, buffers=None):
-        """Forward a comm_msg from the browser to the kernel.
+    async def send_comm_msg(self, content: dict, buffers=None, msg_id: str | None = None) -> str:
+        """Send a comm_msg to the kernel, unthrottled.
 
         When buffers are provided, the message is sent using Jupyter's
         binary framed wire format so widgets like FileUpload and
-        anywidget custom messages can transport raw bytes.
+        anywidget custom messages can transport raw bytes. Returns the
+        message's msg_id.
         """
-        msg_id = uuid.uuid4().hex
+        msg_id = msg_id or uuid.uuid4().hex
         # Remember which comm_id this msg_id came from, so we can
         # attribute callback output back to the originating widget.
         comm_id = content.get("comm_id", "")
         if comm_id:
             self._comm_msg_origins[msg_id] = comm_id
+            if len(self._comm_msg_origins) > _COMM_ORIGIN_LIMIT:
+                # Insertion-ordered: drop the oldest.
+                del self._comm_msg_origins[next(iter(self._comm_msg_origins))]
         message = {
             "header": {
                 "msg_id": msg_id,
@@ -466,6 +655,58 @@ class KernelConnection:
         except (websockets.ConnectionClosed, Exception):
             self._dead = True
             raise
+        return msg_id
+
+    async def send_browser_comm_msg(self, content: dict, buffers=None):
+        """Forward a browser comm_msg with the JupyterLab widget-sync throttle.
+
+        A plain state update waits while an earlier update to the same comm is
+        in flight; its state merges into a buffer sent when the kernel goes
+        idle on that update, so a dragged slider runs its callbacks at the
+        kernel's pace instead of queueing one per input event. Any other
+        message (custom events, updates carrying buffers) first sends every
+        buffer, so the kernel sees state changes before the clicks and submits
+        that followed them.
+        """
+        comm_id = content.get("comm_id", "")
+        data = content.get("data") or {}
+        if comm_id and data.get("method") == "update" and not buffers:
+            state = data.get("state") or {}
+            inflight = self._sync_inflight.get(comm_id)
+            if inflight and time.monotonic() - inflight[1] < _SYNC_STALE_AFTER:
+                self._sync_buffered.setdefault(comm_id, {}).update(state)
+                return
+            buffered = self._sync_buffered.pop(comm_id, None)
+            await self._send_sync(comm_id, {**buffered, **state} if buffered else state)
+            return
+        while self._sync_buffered:
+            buffered_id = next(iter(self._sync_buffered))
+            await self._send_sync(buffered_id, self._sync_buffered.pop(buffered_id))
+        await self.send_comm_msg(content, buffers)
+
+    async def _send_sync(self, comm_id: str, state: dict):
+        """Send a state update and hold later ones for the comm until its idle."""
+        previous = self._sync_inflight.get(comm_id)
+        if previous:
+            self._sync_inflight_ids.pop(previous[0], None)
+        msg_id = uuid.uuid4().hex
+        # Registered before the send: the listener and other tabs run during it.
+        self._sync_inflight[comm_id] = (msg_id, time.monotonic())
+        self._sync_inflight_ids[msg_id] = comm_id
+        await self.send_comm_msg(
+            {"comm_id": comm_id,
+             "data": {"method": "update", "state": state, "buffer_paths": []}},
+            msg_id=msg_id)
+
+    async def _release_sync(self, msg_id: str):
+        """The kernel finished an in-flight update: send its comm's buffer."""
+        comm_id = self._sync_inflight_ids.pop(msg_id, None)
+        if comm_id is None:
+            return
+        self._sync_inflight.pop(comm_id, None)
+        state = self._sync_buffered.pop(comm_id, None)
+        if state is not None:
+            await self._send_sync(comm_id, state)
 
     async def run_setup(self, code: str):
         """Fire-and-forget a silent setup execution against a fresh kernel.
@@ -527,6 +768,8 @@ class KernelConnection:
     async def close(self):
         if self._listener_task:
             self._listener_task.cancel()
+        if self._outputs_flush_task:
+            self._outputs_flush_task.cancel()
         if self.ws:
             await self.ws.close()
 
@@ -683,84 +926,6 @@ class AsyncJupyterManager:
             except Exception as e:
                 print(f"Error deleting kernel: {e}")
 
-    def wrap_msg(self, msg_type, msg_data):
-        return json.dumps({msg_type: msg_data})
-
-    async def execute_code_stream(self, kernel_id: str, code: str):
-        """
-        Yields output chunks as they arrive from Jupyter.
-        Legacy method kept for backward compatibility.
-        """
-        ws_url = f"{JUPYTER_WS}/api/kernels/{kernel_id}/channels"
-
-        async with websockets.connect(ws_url) as ws:
-            msg_id = uuid.uuid4().hex
-
-            # Send Execute Request
-            message = {
-                "header": {
-                    "msg_id": msg_id,
-                    "username": "wiki_user",
-                    "session": uuid.uuid4().hex,
-                    "msg_type": "execute_request",
-                    "date": datetime.now(timezone.utc).isoformat(),
-                },
-                "parent_header": {},
-                "metadata": {},
-                "content": {
-                    "code": code,
-                    "silent": False,
-                    "store_history": True,
-                    "stop_on_error": True,
-                },
-            }
-            await ws.send(json.dumps(message))
-
-            # Stream Results
-            while True:
-                response = await ws.recv()
-                msg = json.loads(response)
-
-                # Filter messages unrelated to our request
-                if msg["parent_header"].get("msg_id") != msg_id:
-                    continue
-
-                msg_type = msg["msg_type"]
-                content = msg["content"]
-
-                # Standard Output (print statements)
-                if msg_type == "stream":
-                    d = content["text"]
-                    d = d.replace("\n", "<br/>")
-                    yield self.wrap_msg("html", d)
-
-                # Errors
-                elif msg_type == "error":
-                    d = f"<pre>Error: {content['evalue']}</pre>"
-                    yield self.wrap_msg("html", d)
-
-                #
-                elif (msg_type == "execute_result") | (msg_type == "display_data"):
-                    data = content["data"]
-                    if (d := data.get("text/plain")) and not data.get(
-                        "application/vnd.jupyter.widget-view+json"
-                    ):
-                        d = f"<pre>{d}</pre>"
-                        yield self.wrap_msg("html", d)
-
-                    if d := data.get("text/html"):
-                        yield self.wrap_msg("html", d)
-                    if d := data.get("image/png"):
-                        d = f'<img src="data:image/png;base64,{d}">'
-                        yield self.wrap_msg("html", d)
-                    if d := data.get("image/svg+xml"):
-                        yield self.wrap_msg("html", d)
-
-                # Execution Finished
-                elif msg_type == "status":
-                    if content["execution_state"] == "idle":
-                        break
-
     async def prune_stale_kernels(self, max_age_seconds=3600):
         """
         Query Jupyter for active kernels, check their last_activity,
@@ -857,33 +1022,59 @@ class AsyncJupyterManager:
             print(f"   - Unmapped from page: {page}")
 
 
+def _bundle_to_html(data: dict) -> str | None:
+    """Richest renderable type of a MIME bundle as HTML, or None."""
+    if d := data.get("text/html"):
+        return d
+    if d := data.get("image/png"):
+        return f'<img src="data:image/png;base64,{d}">'
+    if d := data.get("image/svg+xml"):
+        return d
+    if d := data.get("text/plain"):
+        return f"<pre>{_html_escape(d)}</pre>"
+    return None
+
+
 def format_execution_message(msg, cell_id):
     """Convert a Jupyter kernel message to the browser message format."""
     msg_type = msg["msg_type"]
     content = msg["content"]
 
     if msg_type == "stream":
-        text = content["text"].replace("\n", "<br/>")
-        return {"html": text, "cell_id": cell_id}
+        # Raw text: the browser renders ANSI / carriage returns and escapes it.
+        return {"stream": content["text"], "stream_name": content.get("name", "stdout"),
+                "cell_id": cell_id}
 
     elif msg_type == "error":
-        return {"html": f"<pre>Error: {content['evalue']}</pre>", "cell_id": cell_id}
+        # Full traceback (ANSI-colored); the browser renders and escapes it.
+        tb = content.get("traceback") or []
+        text = "\n".join(tb) if tb else f"{content.get('ename', 'Error')}: {content.get('evalue', '')}"
+        return {"stream": text, "stream_name": "error", "cell_id": cell_id}
 
-    elif msg_type in ("execute_result", "display_data"):
-        data = content["data"]
+    elif msg_type in ("execute_result", "display_data", "update_display_data"):
+        data = content.get("data") or {}
+        # display(..., display_id=...) outputs are tagged so a later
+        # update_display_data can replace them in place.
+        display_id = (content.get("transient") or {}).get("display_id")
+        if msg_type == "update_display_data" and not display_id:
+            return None
 
         # Widget view -- send as widget message, not HTML
-        if view_spec := data.get("application/vnd.jupyter.widget-view+json"):
-            return {"widget_view": view_spec, "cell_id": cell_id}
+        if view_spec := data.get(WIDGET_VIEW_MIME):
+            out = {"widget_view": view_spec, "cell_id": cell_id}
+        elif (html := _bundle_to_html(data)) is not None:
+            out = {"html": html, "cell_id": cell_id}
+        else:
+            return None
+        if display_id:
+            key = "update_display" if msg_type == "update_display_data" else "display_id"
+            out[key] = display_id
+        return out
 
-        if d := data.get("text/html"):
-            return {"html": d, "cell_id": cell_id}
-        if d := data.get("image/png"):
-            return {"html": f'<img src="data:image/png;base64,{d}">', "cell_id": cell_id}
-        if d := data.get("image/svg+xml"):
-            return {"html": d, "cell_id": cell_id}
-        if d := data.get("text/plain"):
-            return {"html": f"<pre>{d}</pre>", "cell_id": cell_id}
+    elif msg_type == "clear_output":
+        # IPython.display.clear_output(); wait=True defers the wipe to the
+        # cell's next output.
+        return {"clear_output": True, "wait": bool(content.get("wait")), "cell_id": cell_id}
 
     elif msg_type == "input_request":
         prompt = content.get("prompt", "")

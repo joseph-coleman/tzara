@@ -10,7 +10,7 @@
 {% block toc %}{% endblock toc %}
 
 {% block content %}
-{% set v = vault|default('main', true) %}
+{% set v = vault or home_vault() %}
 <div id="search-page">
 
     <form action="/search/{{v}}" method="get" class="search-page-form">

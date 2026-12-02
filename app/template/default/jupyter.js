@@ -66,6 +66,193 @@
         processNext(0);
     }
 
+    // ===== Terminal-style stream output (ANSI SGR + \r overwrite) =====
+    // Consecutive stream chunks share one <pre>; any other output ends the run,
+    // so a later chunk starts a fresh <pre> and cursor motion never reaches back
+    // across a display_data. Text is only ever placed via textContent.
+    var STREAM_TOKEN_RE = /\x1b\[([0-9;?]*)([@-~])|\x1b[^\[]?|[\r\n]|[^\x1b\r\n]+/g;
+    var STREAM_PARTIAL_RE = /\x1b(\[[0-9;?]*)?$/;
+
+    function applySgr(style, params) {
+        var p = params === "" ? [0] : params.split(";").map(function(n) { return parseInt(n, 10) || 0; });
+        for (var i = 0; i < p.length; i++) {
+            var n = p[i];
+            if (n === 0) { style.fg = style.bg = null; style.bold = style.dim = style.italic = style.underline = false; }
+            else if (n === 1) style.bold = true;
+            else if (n === 2) style.dim = true;
+            else if (n === 3) style.italic = true;
+            else if (n === 4) style.underline = true;
+            else if (n === 22) style.bold = style.dim = false;
+            else if (n === 23) style.italic = false;
+            else if (n === 24) style.underline = false;
+            else if (n >= 30 && n <= 37) style.fg = n - 30;
+            else if (n >= 90 && n <= 97) style.fg = n - 90 + 8;
+            else if (n === 39) style.fg = null;
+            else if (n >= 40 && n <= 47) style.bg = n - 40;
+            else if (n >= 100 && n <= 107) style.bg = n - 100 + 8;
+            else if (n === 49) style.bg = null;
+            else if (n === 38 || n === 48) i += (p[i + 1] === 5) ? 2 : (p[i + 1] === 2 ? 4 : 0); // extended color: skip
+        }
+    }
+
+    function styleClasses(s) {
+        var c = [];
+        if (s.fg !== null) c.push("ansi-fg-" + s.fg);
+        if (s.bg !== null) c.push("ansi-bg-" + s.bg);
+        if (s.bold) c.push("ansi-bold");
+        if (s.dim) c.push("ansi-dim");
+        if (s.italic) c.push("ansi-italic");
+        if (s.underline) c.push("ansi-underline");
+        return c.join(" ");
+    }
+
+    function renderStreamLine(el, cells) {
+        el.textContent = "";
+        var i = 0;
+        while (i < cells.length) {
+            var cls = cells[i].s, text = "";
+            while (i < cells.length && cells[i].s === cls) text += cells[i++].c;
+            if (cls) {
+                var span = document.createElement("span");
+                span.className = cls;
+                span.textContent = text;
+                el.appendChild(span);
+            } else {
+                el.appendChild(document.createTextNode(text));
+            }
+        }
+    }
+
+    // Full traceback (ANSI-colored by IPython); falls back to name + message.
+    function errorText(c) {
+        if (c.traceback && c.traceback.length) return c.traceback.join("\n");
+        return (c.ename ? c.ename + ": " : "") + (c.evalue || "");
+    }
+
+    // text/plain result: literal text in a <pre>, never parsed as markup.
+    function appendPlainText(container, text) {
+        var pre = document.createElement("pre");
+        pre.textContent = text;
+        container.appendChild(pre);
+    }
+
+    // Widget text (descriptions, Label, HTMLMath): optional HTML, and \( \)
+    // / \[ \] math typeset through math.js. No $ delimiters: they collide
+    // with currency (the page-wide config avoids them for the same reason).
+    // Skips the rewrite (and re-typesetting) when nothing changed.
+    function setWidgetText(target, text, allowHtml) {
+        var key = (allowHtml ? "h:" : "t:") + text;
+        if (target._widgetText === key) return;
+        target._widgetText = key;
+        if (allowHtml) target.innerHTML = text;
+        else target.textContent = text;
+        if (text.indexOf("\\(") !== -1 || text.indexOf("\\[") !== -1) renderMathIn(target);
+    }
+
+    function insertHtmlOutput(target, html) {
+        target.insertAdjacentHTML('beforeend', html);
+        activateScripts(target);
+        renderMathIn(target);
+    }
+
+    // display(..., display_id=...) output gets a wrapper so update_display_data
+    // can replace it in place, wherever on the page it is.
+    function displayTarget(container, displayId) {
+        if (!displayId) return container;
+        var wrap = document.createElement("div");
+        wrap.className = "jupyter-display";
+        wrap.dataset.displayId = displayId;
+        container.appendChild(wrap);
+        return wrap;
+    }
+
+    function updateDisplays(displayId, fill) {
+        var targets = document.querySelectorAll(
+            '.jupyter-display[data-display-id="' + CSS.escape(displayId) + '"]');
+        for (var i = 0; i < targets.length; i++) {
+            targets[i].innerHTML = "";
+            fill(targets[i]);
+        }
+    }
+
+    function appendStreamText(container, text, streamName) {
+        streamName = (streamName === "stderr" || streamName === "error") ? streamName : "stdout";
+        var pre = container.lastElementChild;
+        if (!pre || !pre._term || pre._term.name !== streamName) {
+            pre = document.createElement("pre");
+            pre.className = "jupyter-stream jupyter-stream-" + streamName;
+            pre._term = {
+                name: streamName, lines: [[]], row: 0, col: 0, pending: "",
+                style: { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false }
+            };
+            container.appendChild(pre);
+        }
+        var t = pre._term, dirty = {};
+
+        function line(r) { while (t.lines.length <= r) t.lines.push([]); return t.lines[r]; }
+
+        text = t.pending + (text || "");
+        t.pending = "";
+        var partial = STREAM_PARTIAL_RE.exec(text);
+        if (partial) { t.pending = partial[0]; text = text.slice(0, partial.index); }
+
+        var m;
+        STREAM_TOKEN_RE.lastIndex = 0;
+        while ((m = STREAM_TOKEN_RE.exec(text)) !== null) {
+            var tok = m[0];
+            if (m[2] !== undefined) {
+                var n = parseInt(m[1], 10);
+                var arg = isNaN(n) ? 1 : n;
+                switch (m[2]) {
+                    case "m": applySgr(t.style, m[1]); break;
+                    case "K": {
+                        var cells = line(t.row);
+                        var mode = isNaN(n) ? 0 : n;
+                        if (mode === 0) cells.length = Math.min(cells.length, t.col);
+                        else if (mode === 1) for (var k = 0; k < Math.min(t.col, cells.length); k++) cells[k] = { c: " ", s: "" };
+                        else cells.length = 0;
+                        dirty[t.row] = true;
+                        break;
+                    }
+                    case "A": t.row = Math.max(0, t.row - arg); break;
+                    case "B": t.row += arg; line(t.row); break;
+                    case "C": t.col += arg; break;
+                    case "D": t.col = Math.max(0, t.col - arg); break;
+                    case "G": t.col = Math.max(0, arg - 1); break;
+                    case "J":
+                        if (n === 2 || n === 3) { t.lines = [[]]; t.row = t.col = 0; pre.textContent = ""; dirty[0] = true; }
+                        break;
+                    default: break; // modes (?25l/h) and other CSI sequences are dropped
+                }
+            } else if (tok === "\n") {
+                t.row++; t.col = 0; line(t.row);
+                dirty[t.row] = true;
+            } else if (tok === "\r") {
+                t.col = 0;
+            } else if (tok.charCodeAt(0) !== 27) {
+                var cells2 = line(t.row), cls = styleClasses(t.style);
+                while (cells2.length < t.col) cells2.push({ c: " ", s: "" });
+                for (var j = 0; j < tok.length; j++) cells2[t.col++] = { c: tok[j], s: cls };
+                dirty[t.row] = true;
+            }
+        }
+
+        while (pre.children.length < t.lines.length) {
+            var div = document.createElement("span");
+            div.className = "jupyter-line";
+            pre.appendChild(div);
+        }
+        for (var r in dirty) {
+            if (!pre.children[r]) continue;
+            renderStreamLine(pre.children[r], t.lines[r] || []);
+            // KaTeX skips <pre> descendants but not the root it is handed, so
+            // typeset per line span.
+            if (pre.children[r].textContent.indexOf("\\(") !== -1 || pre.children[r].textContent.indexOf("\\[") !== -1) {
+                renderMathIn(pre.children[r]);
+            }
+        }
+    }
+
     // ===== KaTeX typesetting for freshly-inserted output =====
     // Cell output arrives after page load, so the initial KaTeX pass never
     // touched it. Re-typeset the just-inserted subtree using the shared
@@ -247,14 +434,41 @@
         }
 
 
+        // Execution output (stream text: ANSI + carriage-return aware)
+        if (data.stream !== undefined && data.cell_id) {
+            const exec = pendingExecutions[data.cell_id];
+            if (exec) {
+                appendStreamText(cellOutputTarget(exec), data.stream, data.stream_name);
+                exec.outputArea.scrollTop = exec.outputArea.scrollHeight;
+            }
+            return;
+        }
+
+        // update_display_data: replace that display wherever it is on the page
+        if (data.update_display) {
+            updateDisplays(data.update_display, function(target) {
+                if (data.widget_view) renderWidgetView(data.widget_view.model_id, target);
+                else insertHtmlOutput(target, data.html);
+            });
+            return;
+        }
+
         // Execution output (html)
         if (data.html !== undefined && data.cell_id) {
             const exec = pendingExecutions[data.cell_id];
             if (exec) {
-                exec.outputArea.insertAdjacentHTML('beforeend', data.html);
-                activateScripts(exec.outputArea);
-                renderMathIn(exec.outputArea);
+                insertHtmlOutput(displayTarget(cellOutputTarget(exec), data.display_id), data.html);
                 exec.outputArea.scrollTop = exec.outputArea.scrollHeight;
+            }
+            return;
+        }
+
+        // IPython clear_output(); wait=True defers the wipe to the next output
+        if (data.clear_output && data.cell_id) {
+            const exec = pendingExecutions[data.cell_id];
+            if (exec) {
+                exec.clearPending = !!data.wait;
+                if (!data.wait) exec.outputArea.innerHTML = "";
             }
             return;
         }
@@ -263,7 +477,7 @@
         if (data.input_request && data.cell_id) {
             const exec = pendingExecutions[data.cell_id];
             if (exec) {
-                showInputPrompt(exec.outputArea, data.prompt || "", data.password || false);
+                showInputPrompt(cellOutputTarget(exec), data.prompt || "", data.password || false);
             }
             return;
         }
@@ -273,7 +487,7 @@
             const modelId = data.widget_view.model_id;
             const exec = pendingExecutions[data.cell_id];
             if (exec) {
-                renderWidgetView(modelId, exec.outputArea);
+                renderWidgetView(modelId, displayTarget(cellOutputTarget(exec), data.display_id));
             }
             return;
         }
@@ -306,6 +520,15 @@
             handleKernelMessage(data.kernel_msg, data.source_comm_id || "", data.buffers_base64 || null);
             return;
         }
+    }
+
+    // A pending clear_output(wait=True) lands just before the next output.
+    function cellOutputTarget(exec) {
+        if (exec.clearPending) {
+            exec.clearPending = false;
+            exec.outputArea.innerHTML = "";
+        }
+        return exec.outputArea;
     }
 
     // ===== Input Prompt (Python input()) =====
@@ -458,10 +681,13 @@
                     model._anywidgetWrapper._fireChange(Object.keys(newState));
                 }
 
-                // Re-render all views of this model
-                for (let i = 0; i < model.views.length; i++) {
-                    updateWidgetView(model, model.views[i]);
+                // Re-render all live views of this model
+                var views = pruneViews(model);
+                for (let i = 0; i < views.length; i++) {
+                    updateWidgetView(model, views[i]);
                 }
+                // Layout/Style models style other widgets' views
+                if (model.styledViews) restyleViews(model);
 
                 // Propagate jslink/jsdlink for kernel-initiated changes
                 propagateLinks(commId);
@@ -493,41 +719,20 @@
             }
         }
 
-        // Output messages forwarded from widget callbacks (e.g. button on_click).
-        // Route to any Output widget whose msg_id matches the parent_header.
-        // If no Output widget captures it, route to the cell containing the
-        // source widget (orphaned output from print/display outside 'with out:').
+        // Output from widget callbacks (e.g. button on_click) outside any
+        // `with out:` - the server folds captured output into Output state -
+        // goes to the cell containing the widget that triggered it.
         else if (msgType === "stream" || msgType === "display_data" ||
                  msgType === "execute_result" || msgType === "error") {
-            var parentMsgId = (msg.parent_header && msg.parent_header.msg_id) || "";
-            var captured = false;
-            if (parentMsgId) {
-                for (var cid in widgetModels) {
-                    var m = widgetModels[cid];
-                    if (m.model_name === "OutputModel" && m.state.msg_id === parentMsgId) {
-                        appendOutputToWidget(m, msg);
-                        captured = true;
-                        break;
-                    }
-                }
-            }
-            if (!captured && sourceCommId) {
-                routeOrphanedOutput(sourceCommId, msg);
-            }
+            if (sourceCommId) routeOrphanedOutput(sourceCommId, msg);
         }
 
-        else if (msgType === "clear_output") {
-            var parentMsgId = (msg.parent_header && msg.parent_header.msg_id) || "";
-            if (parentMsgId) {
-                for (var cid in widgetModels) {
-                    var m = widgetModels[cid];
-                    if (m.model_name === "OutputModel" && m.state.msg_id === parentMsgId) {
-                        for (var vi = 0; vi < m.views.length; vi++) {
-                            m.views[vi].innerHTML = "";
-                        }
-                        break;
-                    }
-                }
+        else if (msgType === "update_display_data") {
+            var displayId = content.transient && content.transient.display_id;
+            if (displayId) {
+                updateDisplays(displayId, function(target) {
+                    appendMimeBundle(target, content.data || {});
+                });
             }
         }
     }
@@ -556,6 +761,20 @@
         }, buffers);
         // Propagate jslink/jsdlink after any user-initiated state change
         propagateLinks(commId);
+    }
+
+    // Views whose element left the document (cell re-run, container or Output
+    // re-render) are dropped so they neither collect nor misroute callback
+    // output.
+    function pruneViews(model) {
+        model.views = model.views.filter(function(v) {
+            if (v.isConnected) return true;
+            if (v._anywidgetCleanup) {
+                try { v._anywidgetCleanup(); } catch (e) { console.warn("anywidget view cleanup error:", e); }
+            }
+            return false;
+        });
+        return model.views;
     }
 
     function syncOtherViews(model, currentViewEl) {
@@ -792,11 +1011,153 @@
         this._pendingChanges = [];
     };
 
+    // ===== Generic view decoration (DOMWidget traits) =====
+    // Every view is decorated after each render/update: layout, style,
+    // tooltip, add_class(), description, button_style/box_style. Layout and
+    // Style are separate models (comms), so each keeps the views it styles
+    // (styledViews) and re-decorates them when it changes.
+
+    // Style trait -> [CSS properties, target]. Target "" is the view root;
+    // otherwise a selector matched against the root and its descendants.
+    var STYLE_PROPS = {
+        description_width: [["width", "min-width"], ":scope > .widget-label, :scope > .widget-indent"],
+        handle_color:      [["--widget-handle-color"], ""],
+        bar_color:         [["background-color"], ".widget-progress-bar-fill"],
+        button_color:      [["background-color"], ".widget-button"],
+        button_width:      [["width"], ".widget-toggle"],
+        background:        [["background-color"], ""],
+        font_family:       [["font-family"], ""],
+        font_size:         [["font-size"], ""],
+        font_style:        [["font-style"], ""],
+        font_variant:      [["font-variant"], ""],
+        font_weight:       [["font-weight"], ""],
+        text_color:        [["color"], ""],
+        text_decoration:   [["text-decoration"], ""]
+    };
+    // Per style model retargeting (as in JupyterLab): text widgets style the
+    // field, and buttons are targeted directly because they do not inherit font.
+    var STYLE_FIELD = "input, textarea";
+    var STYLE_BUTTON_FONT = {
+        font_family: ".widget-button", font_size: ".widget-button", font_style: ".widget-button",
+        font_variant: ".widget-button", font_weight: ".widget-button",
+        text_color: ".widget-button", text_decoration: ".widget-button"
+    };
+    var STYLE_TARGETS = {
+        TextStyleModel: { background: STYLE_FIELD, font_size: STYLE_FIELD, text_color: STYLE_FIELD },
+        ButtonStyleModel: STYLE_BUTTON_FONT,
+        ToggleButtonsStyleModel: { font_weight: ".widget-toggle" }
+    };
+    // Layout traits that belong on the media element, not its wrapper.
+    var LAYOUT_MEDIA_PROPS = { object_fit: true, object_position: true };
+    // Layout traits whose CSS name is not the trait with "_" -> "-".
+    var LAYOUT_CSS_NAMES = { grid_gap: "gap" };
+
+    function refModel(ref) {
+        return (typeof ref === "string" && ref.indexOf("IPY_MODEL_") === 0)
+            ? widgetModels[ref.slice(10)] : null;
+    }
+
+    function decorationTargets(el, selector) {
+        if (!selector) return [el];
+        var found = Array.prototype.slice.call(el.querySelectorAll(selector));
+        if (selector.indexOf(":scope") !== 0 && el.matches(selector)) found.unshift(el);
+        return found;
+    }
+
+    function decorateView(model, el) {
+        var state = model.state;
+        el._widgetModel = model;
+
+        // Only undo what decoration set, never renderer-owned inline styles.
+        var applied = el._decorated || [];
+        for (var i = 0; i < applied.length; i++) applied[i][0].style.removeProperty(applied[i][1]);
+        applied = el._decorated = [];
+        function set(target, prop, value) {
+            target.style.setProperty(prop, value);
+            applied.push([target, prop]);
+        }
+
+        var layout = refModel(state.layout);
+        if (layout) {
+            var media = el.querySelector(":scope > img, :scope > video, :scope > audio");
+            for (var key in layout.state) {
+                var val = layout.state[key];
+                if (key.charAt(0) === "_" || val === null || val === undefined || val === "") continue;
+                set(LAYOUT_MEDIA_PROPS[key] && media ? media : el,
+                    LAYOUT_CSS_NAMES[key] || key.replace(/_/g, "-"), String(val));
+            }
+        }
+
+        var style = refModel(state.style);
+        if (style) {
+            var overrides = STYLE_TARGETS[style.model_name] || {};
+            for (var skey in style.state) {
+                var spec = STYLE_PROPS[skey];
+                var sval = style.state[skey];
+                if (!spec || sval === null || sval === undefined || sval === "") continue;
+                var targets = decorationTargets(el, overrides[skey] !== undefined ? overrides[skey] : spec[1]);
+                for (var t = 0; t < targets.length; t++) {
+                    for (var p = 0; p < spec[0].length; p++) set(targets[t], spec[0][p], String(sval));
+                }
+            }
+        }
+
+        // add_class() / remove_class()
+        var prevClasses = el._domClasses || [];
+        for (var c = 0; c < prevClasses.length; c++) el.classList.remove(prevClasses[c]);
+        el._domClasses = (state._dom_classes || []).slice();
+        for (var c2 = 0; c2 < el._domClasses.length; c2++) el.classList.add(el._domClasses[c2]);
+
+        if ("tooltip" in state) {
+            if (state.tooltip) el.title = state.tooltip;
+            else el.removeAttribute("title");
+        }
+
+        // Description label (owned here, not by renderers): HTML when
+        // description_allow_html, math typeset, hidden when empty so an
+        // undescribed widget takes no label width (as in Jupyter).
+        var label = el.querySelector(":scope > .widget-label");
+        if (label && "description" in state) {
+            var text = state.description || "";
+            setWidgetText(label, text, !!state.description_allow_html);
+            label.style.display = text ? "" : "none";
+        }
+
+        if ("button_style" in state) {
+            var buttons = decorationTargets(el, ".widget-button, .widget-toggle");
+            for (var b = 0; b < buttons.length; b++) {
+                if (state.button_style) buttons[b].dataset.buttonStyle = state.button_style;
+                else delete buttons[b].dataset.buttonStyle;
+            }
+        }
+        if ("box_style" in state) {
+            if (state.box_style) el.dataset.boxStyle = state.box_style;
+            else delete el.dataset.boxStyle;
+        }
+
+        var owners = [layout, style];
+        for (var o = 0; o < owners.length; o++) {
+            var m = owners[o];
+            if (!m) continue;
+            if (!m.styledViews) m.styledViews = [];
+            if (m.styledViews.indexOf(el) === -1) m.styledViews.push(el);
+        }
+    }
+
+    // A Layout/Style model changed: re-decorate the views it styles.
+    function restyleViews(styleModel) {
+        styleModel.styledViews = styleModel.styledViews.filter(function(v) { return v.isConnected; });
+        for (var i = 0; i < styleModel.styledViews.length; i++) {
+            var v = styleModel.styledViews[i];
+            if (v._widgetModel) decorateView(v._widgetModel, v);
+        }
+    }
+
     // ===== Widget Renderers =====
 
     const RENDERERS = {
-        "IntSliderModel":    renderIntSlider,
-        "FloatSliderModel":  renderFloatSlider,
+        "IntSliderModel":    renderSlider,
+        "FloatSliderModel":  renderSlider,
         "IntTextModel":      renderIntText,
         "FloatTextModel":    renderFloatText,
         "TextModel":         renderText,
@@ -809,6 +1170,7 @@
         "HTMLMathModel":     renderHTMLWidget,
         "LabelModel":        renderLabel,
         "OutputModel":       renderOutput,
+        "BoxModel":          renderBox,
         "VBoxModel":         renderVBox,
         "HBoxModel":         renderHBox,
         "MPLCanvasModel":    renderMPLCanvas,
@@ -822,15 +1184,22 @@
         "PasswordModel":     renderPassword,
         "ComboboxModel":     renderCombobox,
         "ColorPickerModel":  renderColorPicker,
-        "DatePickerModel":   renderDatePicker,
-        "DateModel":         renderDatePicker,
-        "TimePickerModel":   renderTimePicker,
-        "TimeModel":         renderTimePicker,
-        "SelectionSliderModel": renderSelectionSlider,
-        "IntRangeSliderModel": renderIntRangeSlider,
-        "FloatRangeSliderModel": renderFloatRangeSlider,
-        "FloatLogSliderModel": renderFloatLogSlider,
+        "DatePickerModel":   renderDateTime,
+        "DateModel":         renderDateTime,
+        "TimePickerModel":   renderDateTime,
+        "TimeModel":         renderDateTime,
+        "DatetimeModel":     renderDateTime,
+        "NaiveDatetimeModel": renderDateTime,
+        "SelectionSliderModel": renderSlider,
+        "SelectionRangeSliderModel": renderSlider,
+        "IntRangeSliderModel": renderSlider,
+        "FloatRangeSliderModel": renderSlider,
+        "FloatLogSliderModel": renderSlider,
         "FileUploadModel":   renderFileUpload,
+        "TagsInputModel":    renderTagsInput,
+        "ColorsInputModel":  renderTagsInput,
+        "IntsInputModel":    renderTagsInput,
+        "FloatsInputModel":  renderTagsInput,
         "IntProgressModel":  renderIntProgress,
         "FloatProgressModel": renderFloatProgress,
         "ValidModel":        renderValid,
@@ -871,6 +1240,7 @@
         const viewEl = renderer(model);
         viewEl.dataset.widgetModelId = modelId;
         viewEl.classList.add("tzara-widget");
+        decorateView(model, viewEl);
         parentEl.appendChild(viewEl);
         model.views.push(viewEl);
     }
@@ -879,6 +1249,7 @@
         var container = document.createElement("div");
         container.className = "tzara-widget anywidget-container";
         container.dataset.widgetModelId = model.comm_id;
+        decorateView(model, container);
         parentEl.appendChild(container);
         container.textContent = "Loading widget\u2026";
 
@@ -934,111 +1305,351 @@
     }
 
     function updateWidgetView(model, viewEl) {
-        if (model._anywidgetWrapper) return; // anywidget updates via change events
-        const renderer = RENDERERS[model.model_name];
-        if (renderer && renderer.update) {
-            renderer.update(model, viewEl);
+        // anywidget content updates via its own change events
+        if (!model._anywidgetWrapper) {
+            const renderer = RENDERERS[model.model_name];
+            if (renderer && renderer.update) {
+                renderer.update(model, viewEl);
+            }
         }
+        decorateView(model, viewEl);
     }
 
-    // --- IntSlider ---
-    function renderIntSlider(model) {
-        console.log("Render Int Slider")
-        console.log(model)
+    // ===== Number formatting (readout_format) =====
+    // readout_format uses the d3-format specifier language (itself modeled on
+    // Python's format spec): [[fill]align][sign][symbol][0][width][,][.precision][~][type].
+    // en-US locale; negatives use U+2212 like d3-format 3 (what JupyterLab shows).
+    var NUMBER_SPEC_RE = /^(?:(.)?([<>=^]))?([+\-( ])?([$#])?(0)?(\d+)?(,)?(\.\d+)?(~)?([a-z%])?$/i;
+    var NUMBER_TYPES = "%bcdefgoprsxX";
+    var SI_PREFIXES = ["y", "z", "a", "f", "p", "n", "\u00b5", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+    var NUMBER_MINUS = "\u2212";
+    var _numberFormatters = new Map();
+
+    function numberFormatter(spec) {
+        spec = spec || "";
+        var fmt = _numberFormatters.get(spec);
+        if (!fmt) {
+            var m = NUMBER_SPEC_RE.exec(spec);
+            fmt = m ? compileNumberFormat(m) : function(x) { return String(x); };
+            _numberFormatters.set(spec, fmt);
+        }
+        return fmt;
+    }
+
+    function clampNumber(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    // Mantissa digits and decimal exponent at p significant digits (all digits
+    // when p is 0): 1234.5 @ 3 -> {digits: "123", exp: 3}. Null for NaN/Infinity.
+    function significantDigits(x, p) {
+        var m = /^(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(p ? x.toExponential(p - 1) : x.toExponential());
+        return m ? { digits: m[1] + (m[2] || ""), exp: +m[3] } : null;
+    }
+
+    // Digit string with the decimal point after intLen digits (zero padded).
+    function placeDecimalPoint(digits, intLen) {
+        if (intLen <= 0) return "0." + "0".repeat(-intLen) + digits;
+        if (intLen >= digits.length) return digits + "0".repeat(intLen - digits.length);
+        return digits.slice(0, intLen) + "." + digits.slice(intLen);
+    }
+
+    // [text, SI exponent] for a non-negative number in the given type.
+    function numberBody(type, a, p) {
+        var d;
+        switch (type) {
+            case "%": return [(a * 100).toFixed(p), 0];
+            case "b": return [Math.round(a).toString(2), 0];
+            case "o": return [Math.round(a).toString(8), 0];
+            case "x": return [Math.round(a).toString(16), 0];
+            case "X": return [Math.round(a).toString(16).toUpperCase(), 0];
+            case "d":
+                a = Math.round(a);
+                return [a >= 1e21 ? a.toLocaleString("en-US", { useGrouping: false }) : String(a), 0];
+            case "e": return [a.toExponential(p), 0];
+            case "f": return [a.toFixed(p), 0];
+            case "g": return [a.toPrecision(p), 0];
+            case "p": a *= 100; // falls through: percent of the rounded form
+            case "r":
+                d = significantDigits(a, p);
+                return [d ? placeDecimalPoint(d.digits, d.exp + 1) : String(a), 0];
+            case "s": {
+                d = significantDigits(a, p);
+                if (!d) return [String(a), 0];
+                var si = clampNumber(Math.floor(d.exp / 3), -8, 8) * 3;
+                var intLen = d.exp - si + 1;
+                if (intLen > 0) return [placeDecimalPoint(d.digits, intLen), si];
+                // Below the smallest prefix fewer significant digits fit.
+                return ["0." + "0".repeat(-intLen) + significantDigits(a, Math.max(0, p + intLen - 1)).digits, si];
+            }
+        }
+        return [String(a), 0];
+    }
+
+    // "~": drop insignificant trailing zeros (and a bare point) before any exponent.
+    function trimInsignificant(s) {
+        return s.replace(/\.(\d*?)0+(?=e|$)/, function(_, keep) { return keep ? "." + keep : ""; });
+    }
+
+    // Thousands separators from the right. With zero padding the padded zeros
+    // are grouped too, stopping at `width` with a partial leading group.
+    function groupDigits(digits, width) {
+        var groups = [], used = 0, end = digits.length;
+        while (end > 0) {
+            var size = 3;
+            if (used + size + 1 > width) size = Math.max(1, width - used);
+            groups.unshift(digits.slice(Math.max(0, end - size), end));
+            end -= size;
+            used += size + 1;
+            if (used > width) break;
+        }
+        return groups.join(",");
+    }
+
+    function compileNumberFormat(m) {
+        var fill = m[1] === undefined ? " " : m[1], align = m[2] || ">", sign = m[3] || "-";
+        var symbol = m[4] || "", zero = !!m[5], width = m[6] ? +m[6] : 0, comma = !!m[7];
+        var precision = m[8] ? +m[8].slice(1) : null, trim = !!m[9], type = m[10] || "";
+        if (type === "n") { comma = true; type = "g"; }
+        else if (!type || NUMBER_TYPES.indexOf(type) === -1) {
+            // No (or unknown) type: like ~g with 12 significant digits.
+            if (precision === null) precision = 12;
+            trim = true;
+            type = "g";
+        }
+        if (zero || (fill === "0" && align === "=")) { zero = true; fill = "0"; align = "="; }
+        precision = precision === null ? 6
+            : /[gprs]/.test(type) ? clampNumber(precision, 1, 21) : clampNumber(precision, 0, 20);
+        var symbolPrefix = symbol === "$" ? "$" : (symbol === "#" && /[boxX]/.test(type) ? "0" + type.toLowerCase() : "");
+        var unit = symbol === "$" ? "" : (/[%p]/.test(type) ? "%" : "");
+        var splitsDecimal = /[defgprs%]/.test(type);
+
+        return function(value) {
+            var head = symbolPrefix, body, tail = unit;
+            if (type === "c") {
+                tail = String(value) + tail;
+                body = "";
+            } else {
+                value = +value;
+                var negative = value < 0 || 1 / value < 0, si = 0;
+                if (isNaN(value)) {
+                    body = "NaN";
+                } else {
+                    var parts = numberBody(type, Math.abs(value), precision);
+                    body = parts[0];
+                    si = parts[1];
+                }
+                if (trim) body = trimInsignificant(body);
+                if (negative && +body === 0 && sign !== "+") negative = false;
+                head = (negative ? (sign === "(" ? "(" : NUMBER_MINUS) : (sign === "+" || sign === " " ? sign : "")) + head;
+                tail = (type === "s" ? SI_PREFIXES[8 + si / 3] : "") + tail + (negative && sign === "(" ? ")" : "");
+                if (splitsDecimal) {
+                    // Grouping and zero padding apply to the integer digits only.
+                    var cut = body.search(/[^0-9]/);
+                    if (cut >= 0) { tail = body.slice(cut) + tail; body = body.slice(0, cut); }
+                }
+            }
+            if (comma && !zero) body = groupDigits(body, Infinity);
+            var len = head.length + body.length + tail.length;
+            var pad = len < width ? fill.repeat(width - len) : "";
+            if (comma && zero) {
+                body = groupDigits(pad + body, pad ? width - tail.length : Infinity);
+                pad = "";
+            }
+            switch (align) {
+                case "<": return head + body + tail + pad;
+                case "=": return head + pad + body + tail;
+                case "^": {
+                    var half = pad.length >> 1;
+                    return pad.slice(0, half) + head + body + tail + pad.slice(half);
+                }
+                default: return pad + head + body + tail;
+            }
+        };
+    }
+
+    // Readout text back to a number: accepts the formatted forms (U+2212,
+    // grouping, "$", "%" as /100). NaN when not a number.
+    function parseReadoutNumber(text) {
+        var t = String(text).replace(/\u2212/g, "-").replace(/[\s,$]/g, "");
+        var percent = /%$/.test(t);
+        if (percent) t = t.slice(0, -1);
+        if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(t)) return NaN;
+        return percent ? Number(t) / 100 : Number(t);
+    }
+
+    // "lo - hi" with an en dash (as displayed), ":" or a hyphen after the first number.
+    function splitRangeText(text) {
+        return String(text).replace(/\u2212/g, "-").split(/\s*[\u2013\u2014:]\s*|(?<=[\d.%])\s*-\s*/);
+    }
+
+    // --- Sliders (Int/Float/FloatLog/IntRange/FloatRange/Selection/SelectionRange) ---
+    // One implementation; the kind decides the value domain and readout. The
+    // readout is editable like JupyterLab's (Enter/blur commits, Escape
+    // reverts; clamped to min/max), continuous_update=false sends on release,
+    // and min/max/step/orientation/readout/readout_format follow updates.
+    var SLIDER_KINDS = {
+        IntSliderModel:        { cls: "widget-intslider", int: true, format: "d" },
+        FloatSliderModel:      { cls: "widget-floatslider", format: ".2f" },
+        FloatLogSliderModel:   { cls: "widget-floatlogslider", log: true, format: ".3g" },
+        IntRangeSliderModel:   { cls: "widget-intrangeslider", int: true, range: true, format: "d" },
+        FloatRangeSliderModel: { cls: "widget-floatrangeslider", range: true, format: ".2f" },
+        SelectionSliderModel:  { cls: "widget-selectionslider", selection: true },
+        SelectionRangeSliderModel: { cls: "widget-selectionrangeslider", selection: true, range: true }
+    };
+
+    function renderSlider(model) {
+        var kind = SLIDER_KINDS[model.model_name];
         var el = document.createElement("div");
-        el.className = "widget-intslider";
+        el.className = "widget-slider " + kind.cls;
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var slider = document.createElement("input");
-        slider.type = "range";
-        slider.min = model.state.min != null ? model.state.min : 0;
-        slider.max = model.state.max != null ? model.state.max : 100;
-        slider.step = model.state.step != null ? model.state.step : 1;
-        slider.value = model.state.value != null ? model.state.value : 0;
-        slider.orientation = model.state.orientation != null ? model.state.orientation : "horizontal";
-        if (model.state.disabled) slider.disabled = true;
-        if (model.state.orientation=="vertical") {
-            el.classList.add("widget-vertical")
-        }
-        console.log(slider.orientation);
-
-        var readout = document.createElement("span");
-        readout.className = "widget-readout";
-        readout.textContent = slider.value;
-
-        slider.addEventListener("input", function() {
-            var val = parseInt(slider.value);
-            readout.textContent = val;
-            model.state.value = val;
-            sendStateUpdate(model.comm_id, {value: val});
-            syncOtherViews(model, el);
-        });
-
         el.appendChild(label);
-        el.appendChild(slider);
-        el.appendChild(readout);
-        return el;
-    }
-    renderIntSlider.update = function(model, el) {
-        var slider = el.querySelector("input[type=range]");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        if (slider && document.activeElement !== slider) slider.value = model.state.value;
-        if (readout) readout.textContent = model.state.value;
-        if (label) label.textContent = model.state.description || "";
-        if (slider) slider.disabled = model.state.disabled || false;
-    };
 
-    // --- FloatSlider ---
-    function renderFloatSlider(model) {
-        var el = document.createElement("div");
-        el.className = "widget-floatslider";
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var slider = document.createElement("input");
-        slider.type = "range";
-        slider.min = model.state.min != null ? model.state.min : 0.0;
-        slider.max = model.state.max != null ? model.state.max : 1.0;
-        slider.step = model.state.step != null ? model.state.step : 0.1;
-        slider.value = model.state.value != null ? model.state.value : 0.0;
-        slider.orientation = model.state.orientation != null ? model.state.orientation : "horizontal";
-        if (model.state.disabled) slider.disabled = true;
-        if (model.state.orientation=="vertical") {
-            el.classList.add("widget-vertical")
+        var track = el;
+        if (kind.range) {
+            track = document.createElement("div");
+            track.className = "widget-range-container";
+            el.appendChild(track);
+        }
+        var inputs = [];
+        for (var i = 0; i < (kind.range ? 2 : 1); i++) {
+            var input = document.createElement("input");
+            input.type = "range";
+            if (kind.range) input.className = i === 0 ? "widget-range-lo" : "widget-range-hi";
+            track.appendChild(input);
+            inputs.push(input);
         }
 
         var readout = document.createElement("span");
         readout.className = "widget-readout";
-        readout.textContent = parseFloat(slider.value).toFixed(2);
-
-        slider.addEventListener("input", function() {
-            var val = parseFloat(slider.value);
-            readout.textContent = val.toFixed(2);
-            model.state.value = val;
-            sendStateUpdate(model.comm_id, {value: val});
-            syncOtherViews(model, el);
-        });
-
-        el.appendChild(label);
-        el.appendChild(slider);
+        readout.spellcheck = false;
         el.appendChild(readout);
+
+        el._inputs = inputs;
+        el._readout = readout;
+        wireSlider(kind, model, el);
+        renderSliderState(kind, model, el);
         return el;
     }
-    renderFloatSlider.update = function(model, el) {
-        var slider = el.querySelector("input[type=range]");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        if (slider && document.activeElement !== slider) slider.value = model.state.value;
-        if (readout) readout.textContent = parseFloat(model.state.value).toFixed(2);
-        if (label) label.textContent = model.state.description || "";
-        if (slider) slider.disabled = model.state.disabled || false;
+    renderSlider.update = function(model, el) {
+        renderSliderState(SLIDER_KINDS[model.model_name], model, el);
     };
+
+    function wireSlider(kind, model, el) {
+        var inputs = el._inputs, readout = el._readout;
+        inputs.forEach(function(input, i) {
+            // Kernel updates must not yank the thumb out from under a drag.
+            input.addEventListener("pointerdown", function() {
+                el._dragging = true;
+                var end = function() { el._dragging = false; };
+                document.addEventListener("pointerup", end, { once: true });
+                document.addEventListener("pointercancel", end, { once: true });
+            });
+            input.addEventListener("input", function() {
+                if (kind.range && +inputs[0].value > +inputs[1].value) input.value = inputs[1 - i].value;
+                var vals = sliderInputValues(kind, model, el);
+                readout.textContent = sliderReadoutText(kind, model, vals);
+                if (model.state.continuous_update !== false) commitSliderValues(kind, model, el, vals);
+            });
+            // Release / keyboard commit; a no-op when continuous updates already sent it.
+            input.addEventListener("change", function() {
+                el._dragging = false;
+                commitSliderValues(kind, model, el, sliderInputValues(kind, model, el));
+            });
+        });
+        readout.addEventListener("keydown", function(e) {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                readout.blur();
+            } else if (e.key === "Escape") {
+                e.preventDefault();
+                el._readoutRevert = true;
+                readout.blur();
+            }
+        });
+        readout.addEventListener("blur", function() {
+            if (el._readoutRevert) el._readoutRevert = false;
+            else commitSliderReadout(kind, model, el);
+            renderSliderState(kind, model, el);
+        });
+    }
+
+    // Model values for the kind: [value], [lo, hi], [index] or [lo, hi] indices.
+    function sliderStateValues(kind, model) {
+        var s = model.state;
+        if (kind.selection) return kind.range ? (s.index || [0, 0]).slice() : [s.index != null ? s.index : 0];
+        if (kind.range) return (s.value || [s.min, s.max]).slice();
+        return [s.value != null ? s.value : s.min];
+    }
+
+    // Log sliders move in exponent space.
+    function sliderPosition(kind, model, v) {
+        return kind.log ? Math.log(v) / Math.log(model.state.base || 10) : v;
+    }
+
+    function sliderInputValues(kind, model, el) {
+        return el._inputs.map(function(input) {
+            var p = parseFloat(input.value);
+            if (kind.log) return Math.pow(model.state.base || 10, p);
+            return (kind.int || kind.selection) ? Math.round(p) : p;
+        });
+    }
+
+    function sliderReadoutText(kind, model, vals) {
+        var labels = model.state._options_labels || [];
+        var fmt = kind.selection
+            ? function(i) { return labels[i] || ""; }
+            : numberFormatter(model.state.readout_format || kind.format);
+        return vals.map(fmt).join(" \u2013 ");
+    }
+
+    function commitSliderValues(kind, model, el, vals) {
+        var key = kind.selection ? "index" : "value";
+        var next = kind.range ? vals : vals[0];
+        if (JSON.stringify(next) === JSON.stringify(model.state[key])) return;
+        model.state[key] = next;
+        var update = {};
+        update[key] = next;
+        sendStateUpdate(model.comm_id, update);
+        syncOtherViews(model, el);
+    }
+
+    // Invalid text is left for renderSliderState to revert.
+    function commitSliderReadout(kind, model, el) {
+        if (kind.selection) return;
+        var text = el._readout.textContent;
+        var vals = (kind.range ? splitRangeText(text) : [text]).map(parseReadoutNumber);
+        if (vals.length !== (kind.range ? 2 : 1) || !vals.every(Number.isFinite)) return;
+        var s = model.state, base = s.base || 10;
+        var lo = kind.log ? Math.pow(base, s.min) : s.min;
+        var hi = kind.log ? Math.pow(base, s.max) : s.max;
+        vals = vals.map(function(v) { return clampNumber(kind.int ? Math.round(v) : v, lo, hi); });
+        if (kind.range && vals[0] > vals[1]) vals.reverse();
+        commitSliderValues(kind, model, el, vals);
+    }
+
+    function renderSliderState(kind, model, el) {
+        var s = model.state;
+        var count = kind.selection ? (s._options_labels || []).length : 0;
+        var min = kind.selection ? 0 : s.min;
+        var max = kind.selection ? Math.max(0, count - 1) : s.max;
+        var step = kind.selection ? 1 : (s.step == null ? "any" : s.step);
+        var vals = sliderStateValues(kind, model);
+        for (var i = 0; i < el._inputs.length; i++) {
+            var input = el._inputs[i];
+            // Bounds first, so the value is not clamped to stale ones.
+            input.min = min;
+            input.max = max;
+            input.step = step;
+            if (!el._dragging) input.value = sliderPosition(kind, model, vals[i]);
+            input.disabled = !!s.disabled;
+        }
+        var readout = el._readout;
+        readout.style.display = s.readout === false ? "none" : "";
+        readout.contentEditable = (!kind.selection && !s.disabled) ? "true" : "false";
+        if (document.activeElement !== readout) readout.textContent = sliderReadoutText(kind, model, vals);
+        el.classList.toggle("widget-vertical", s.orientation === "vertical");
+    }
 
     // --- IntText ---
     function renderIntText(model) {
@@ -1047,16 +1658,13 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "number";
-        input.value = model.state.value != null ? model.state.value : 0;
-        input.step = model.state.step != null ? model.state.step : 1;
-        if (model.state.disabled) input.disabled = true;
 
         input.addEventListener("change", function() {
             var val = parseInt(input.value);
+            if (isNaN(val)) { input.value = model.state.value; return; }
             model.state.value = val;
             sendStateUpdate(model.comm_id, {value: val});
             syncOtherViews(model, el);
@@ -1064,17 +1672,22 @@
 
         el.appendChild(label);
         el.appendChild(input);
+        updateNumberInput(model, el);
         return el;
     }
-    renderIntText.update = function(model, el) {
-        var input = el.querySelector("input[type=number]");
-        if (input && document.activeElement !== input) {
-            input.value = model.state.value != null ? model.state.value : 0;
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
-    };
+    // Number text boxes: value, bounds and step follow kernel updates (the
+    // spinner arrows and browser validation use them); commits clamp against
+    // the live state. Bounds go first so the value is not clamped to stale ones.
+    function updateNumberInput(model, el) {
+        var s = model.state, input = el.querySelector("input[type=number]");
+        if (!input) return;
+        input.step = s.step == null ? "any" : s.step;
+        input.min = s.min == null ? "" : s.min;
+        input.max = s.max == null ? "" : s.max;
+        if (document.activeElement !== input) input.value = s.value != null ? s.value : 0;
+        input.disabled = !!s.disabled;
+    }
+    renderIntText.update = updateNumberInput;
 
     // --- FloatText ---
     function renderFloatText(model) {
@@ -1083,16 +1696,13 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "number";
-        input.value = model.state.value != null ? model.state.value : 0.0;
-        input.step = model.state.step != null ? model.state.step : 0.01;
-        if (model.state.disabled) input.disabled = true;
 
         input.addEventListener("change", function() {
             var val = parseFloat(input.value);
+            if (isNaN(val)) { input.value = model.state.value; return; }
             model.state.value = val;
             sendStateUpdate(model.comm_id, {value: val});
             syncOtherViews(model, el);
@@ -1100,17 +1710,38 @@
 
         el.appendChild(label);
         el.appendChild(input);
+        updateNumberInput(model, el);
         return el;
     }
-    renderFloatText.update = function(model, el) {
-        var input = el.querySelector("input[type=number]");
-        if (input && document.activeElement !== input) {
-            input.value = model.state.value != null ? model.state.value : 0.0;
+    renderFloatText.update = updateNumberInput;
+
+    // --- Text-like inputs (Text, Password, Combobox, Textarea) ---
+    // continuous_update is read per event: on, every edit is sent; off, the
+    // value goes on change (blur) or Enter. opts.submit: Enter sends
+    // {event: "submit"} (Text.on_submit) after any deferred value.
+    // opts.accept: only accepted values reach the kernel.
+    function bindTextInput(model, el, input, opts) {
+        opts = opts || {};
+        function commit() {
+            if (input.value === model.state.value || (opts.accept && !opts.accept(input.value))) return;
+            model.state.value = input.value;
+            sendStateUpdate(model.comm_id, {value: input.value});
+            syncOtherViews(model, el);
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
-    };
+        input.addEventListener("input", function() {
+            if (model.state.continuous_update !== false) commit();
+        });
+        input.addEventListener("change", function() {
+            if (model.state.continuous_update === false) commit();
+        });
+        if (opts.submit) {
+            input.addEventListener("keydown", function(e) {
+                if (e.key !== "Enter" || e.isComposing) return;
+                if (model.state.continuous_update === false) commit();
+                sendCommMsg(model.comm_id, {method: "custom", content: {event: "submit"}});
+            });
+        }
+    }
 
     // --- Text ---
     function renderText(model) {
@@ -1119,7 +1750,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "text";
@@ -1127,19 +1757,7 @@
         input.placeholder = model.state.placeholder || "";
         if (model.state.disabled) input.disabled = true;
 
-        if (model.state.continuous_update !== false) {
-            input.addEventListener("input", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        } else {
-            input.addEventListener("change", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        }
+        bindTextInput(model, el, input, {submit: true});
 
         el.appendChild(label);
         el.appendChild(input);
@@ -1150,8 +1768,6 @@
         if (input && document.activeElement !== input) {
             input.value = model.state.value || "";
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
         if (input) input.disabled = model.state.disabled || false;
     };
 
@@ -1162,7 +1778,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var textarea = document.createElement("textarea");
         textarea.value = model.state.value || "";
@@ -1170,19 +1785,7 @@
         textarea.rows = model.state.rows || 3;
         if (model.state.disabled) textarea.disabled = true;
 
-        if (model.state.continuous_update !== false) {
-            textarea.addEventListener("input", function() {
-                model.state.value = textarea.value;
-                sendStateUpdate(model.comm_id, {value: textarea.value});
-                syncOtherViews(model, el);
-            });
-        } else {
-            textarea.addEventListener("change", function() {
-                model.state.value = textarea.value;
-                sendStateUpdate(model.comm_id, {value: textarea.value});
-                syncOtherViews(model, el);
-            });
-        }
+        bindTextInput(model, el, textarea);
 
         el.appendChild(label);
         el.appendChild(textarea);
@@ -1193,34 +1796,38 @@
         if (textarea && document.activeElement !== textarea) {
             textarea.value = model.state.value || "";
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
         if (textarea) textarea.disabled = model.state.disabled || false;
     };
 
-    // --- Dropdown ---
-    function renderDropdown(model) {
+    // --- Selection lists (Dropdown, Select, SelectMultiple) ---
+    // Selection widgets send an index into the kernel's CURRENT options, so
+    // rendered items are rebuilt whenever what they are built from changes.
+    function optionsChanged(el, key) {
+        key = JSON.stringify(key || []);
+        if (el._optionsKey === key) return false;
+        el._optionsKey = key;
+        return true;
+    }
+
+    function renderSelectList(model, cls, multiple) {
         var el = document.createElement("div");
-        el.className = "widget-dropdown";
+        el.className = cls;
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var select = document.createElement("select");
-        if (model.state.disabled) select.disabled = true;
-
-        var options = model.state._options_labels || [];
-        for (var i = 0; i < options.length; i++) {
-            var o = document.createElement("option");
-            o.value = options[i];
-            o.textContent = options[i];
-            if (model.state.index != null && i === model.state.index) o.selected = true;
-            select.appendChild(o);
-        }
-
+        select.multiple = multiple;
         select.addEventListener("change", function() {
-            var idx = select.selectedIndex;
+            var idx = null;
+            if (multiple) {
+                idx = [];
+                for (var i = 0; i < select.options.length; i++) {
+                    if (select.options[i].selected) idx.push(i);
+                }
+            } else if (select.selectedIndex !== -1) {
+                idx = select.selectedIndex;
+            }
             model.state.index = idx;
             sendStateUpdate(model.comm_id, {index: idx});
             syncOtherViews(model, el);
@@ -1228,31 +1835,57 @@
 
         el.appendChild(label);
         el.appendChild(select);
+        syncSelectList(model, el);
         return el;
     }
-    renderDropdown.update = function(model, el) {
-        var select = el.querySelector("select");
-        if (select && model.state.index != null) {
-            select.selectedIndex = model.state.index;
+
+    // index null selects nothing (selectedIndex -1, a blank dropdown), as in
+    // JupyterLab; a single <select> left alone would show its first option.
+    function syncSelectList(model, el) {
+        var s = model.state, select = el.querySelector(":scope > select");
+        if (optionsChanged(el, s._options_labels)) {
+            select.textContent = "";
+            var labels = s._options_labels || [];
+            for (var i = 0; i < labels.length; i++) {
+                var o = document.createElement("option");
+                o.value = i;
+                o.textContent = labels[i];
+                select.appendChild(o);
+            }
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (select) select.disabled = model.state.disabled || false;
-    };
+        if (select.multiple) {
+            var picked = s.index || [];
+            for (var j = 0; j < select.options.length; j++) {
+                select.options[j].selected = picked.indexOf(j) !== -1;
+            }
+        } else {
+            select.selectedIndex = s.index == null ? -1 : s.index;
+        }
+        if ("rows" in s) select.size = s.rows || 5;
+        select.disabled = !!s.disabled;
+    }
+
+    function renderDropdown(model) { return renderSelectList(model, "widget-dropdown", false); }
+    function renderSelect(model) { return renderSelectList(model, "widget-select", false); }
+    function renderSelectMultiple(model) { return renderSelectList(model, "widget-selectmultiple", true); }
+    renderDropdown.update = renderSelect.update = renderSelectMultiple.update = syncSelectList;
 
     // --- Checkbox ---
+    // The description sits right of the box. indent (default True) keeps an
+    // empty label column on the left so the box lines up with described
+    // controls; description_width sizes that column.
     function renderCheckbox(model) {
         var el = document.createElement("div");
         el.className = "widget-checkbox";
 
+        var indent = document.createElement("span");
+        indent.className = "widget-indent";
+
         var labelEl = document.createElement("label");
         var cb = document.createElement("input");
         cb.type = "checkbox";
-        cb.checked = model.state.value || false;
-        if (model.state.disabled) cb.disabled = true;
-
-        var span = document.createElement("span");
-        span.textContent = model.state.description || "";
+        var description = document.createElement("span");
+        description.className = "widget-checkbox-description";
 
         cb.addEventListener("change", function() {
             model.state.value = cb.checked;
@@ -1261,25 +1894,64 @@
         });
 
         labelEl.appendChild(cb);
-        labelEl.appendChild(span);
+        labelEl.appendChild(description);
+        el.appendChild(indent);
         el.appendChild(labelEl);
+        renderCheckbox.update(model, el);
         return el;
     }
     renderCheckbox.update = function(model, el) {
+        var s = model.state;
         var cb = el.querySelector("input[type=checkbox]");
-        if (cb) {
-            cb.checked = model.state.value || false;
-            cb.disabled = model.state.disabled || false;
-        }
-        var span = el.querySelector("span");
-        if (span) span.textContent = model.state.description || "";
+        cb.checked = !!s.value;
+        cb.disabled = !!s.disabled;
+        el.querySelector(":scope > .widget-indent").style.display = s.indent === false ? "none" : "";
+        setWidgetText(el.querySelector(".widget-checkbox-description"), s.description || "", !!s.description_allow_html);
     };
+
+    // --- Widget icons (Font Awesome) ---
+    // ipywidgets icon names are Font Awesome names without "fa-"; extra
+    // space-separated tokens are modifiers ("spinner spin"), as in JupyterLab.
+    // The stylesheets come from the fontawesomefree package (/fontawesome/,
+    // see main.py) and load on the first icon; v4-shims keeps FA4 names working.
+    var _iconCssRequested = false;
+    function ensureIconCss() {
+        if (_iconCssRequested) return;
+        _iconCssRequested = true;
+        ["/fontawesome/css/all.min.css", "/fontawesome/css/v4-shims.min.css"].forEach(function(href) {
+            var link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = href;
+            document.head.appendChild(link);
+        });
+    }
+
+    function widgetIcon(name) {
+        var tokens = String(name || "").split(/\s+/).filter(function(t) { return /^[\w-]+$/.test(t); });
+        if (!tokens.length) return null;
+        ensureIconCss();
+        var icon = document.createElement("i");
+        icon.className = "fa " + tokens.map(function(t) { return "fa-" + t.replace(/^fa-/, ""); }).join(" ");
+        icon.setAttribute("aria-hidden", "true");
+        return icon;
+    }
+
+    // Icon (if any) then caption; an icon without a caption is centered.
+    function setButtonContent(btn, iconName, caption) {
+        btn.textContent = "";
+        var icon = widgetIcon(iconName);
+        if (icon) {
+            if (!caption) icon.classList.add("widget-icon-only");
+            btn.appendChild(icon);
+        }
+        if (caption) btn.appendChild(document.createTextNode(caption));
+    }
 
     // --- ToggleButton ---
     function renderToggleButton(model) {
         var btn = document.createElement("button");
         btn.className = "widget-toggle";
-        btn.textContent = model.state.description || "Toggle";
+        setButtonContent(btn, model.state.icon, model.state.description || (model.state.icon ? "" : "Toggle"));
         btn.setAttribute("aria-pressed", model.state.value ? "true" : "false");
         if (model.state.disabled) btn.disabled = true;
 
@@ -1294,7 +1966,7 @@
     }
     renderToggleButton.update = function(model, el) {
         el.setAttribute("aria-pressed", model.state.value ? "true" : "false");
-        el.textContent = model.state.description || "Toggle";
+        setButtonContent(el, model.state.icon, model.state.description || (model.state.icon ? "" : "Toggle"));
         el.disabled = model.state.disabled || false;
     };
 
@@ -1302,12 +1974,8 @@
     function renderButton(model) {
         var btn = document.createElement("button");
         btn.className = "widget-button";
-        btn.textContent = model.state.description || "Button";
+        setButtonContent(btn, model.state.icon, model.state.description || (model.state.icon ? "" : "Button"));
         if (model.state.disabled) btn.disabled = true;
-
-        if (model.state.button_style) {
-            btn.dataset.buttonStyle = model.state.button_style;
-        }
 
         btn.addEventListener("click", function() {
             sendCommMsg(model.comm_id, {
@@ -1319,75 +1987,122 @@
         return btn;
     }
     renderButton.update = function(model, el) {
-        el.textContent = model.state.description || "Button";
+        setButtonContent(el, model.state.icon, model.state.description || (model.state.icon ? "" : "Button"));
         el.disabled = model.state.disabled || false;
     };
 
-    // --- HTML ---
+    // --- HTML / HTMLMath ---
+    // Description in the label column (decorateView), value in the content.
+    // HTMLMath typesets math; plain HTML does not (as in JupyterLab).
     function renderHTMLWidget(model) {
         var el = document.createElement("div");
-        el.className = "widget-html";
-        el.innerHTML = model.state.value || "";
+        el.className = model.model_name === "HTMLMathModel" ? "widget-html widget-htmlmath" : "widget-html";
+        var label = document.createElement("span");
+        label.className = "widget-label";
+        var content = document.createElement("div");
+        content.className = "widget-html-content";
+        el.appendChild(label);
+        el.appendChild(content);
+        renderHTMLWidget.update(model, el);
         return el;
     }
     renderHTMLWidget.update = function(model, el) {
-        el.innerHTML = model.state.value || "";
+        var content = el.querySelector(":scope > .widget-html-content");
+        var value = model.state.value || "";
+        if (model.model_name === "HTMLMathModel") {
+            setWidgetText(content, value, true);
+        } else if (content._html !== value) {
+            content._html = value;
+            content.innerHTML = value;
+        }
     };
 
     // --- Label ---
+    // Value only (JupyterLab's Label shows no description), math typeset.
     function renderLabel(model) {
         var el = document.createElement("span");
         el.className = "widget-label-display";
-        el.textContent = model.state.value || "";
+        renderLabel.update(model, el);
         return el;
     }
     renderLabel.update = function(model, el) {
-        el.textContent = model.state.value || "";
+        setWidgetText(el, model.state.value || "", false);
     };
 
     // --- Output ---
+    var WIDGET_VIEW_MIME = "application/vnd.jupyter.widget-view+json";
+
+    // Richest supported type first; a widget view beats its text/plain repr.
+    function appendMimeBundle(target, data) {
+        var view = data[WIDGET_VIEW_MIME];
+        if (view && view.model_id) {
+            renderWidgetView(view.model_id, target);
+        } else if (data["text/html"]) {
+            insertHtmlOutput(target, data["text/html"]);
+        } else if (data["image/png"]) {
+            target.insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,' + data["image/png"] + '">');
+        } else if (data["image/svg+xml"]) {
+            target.insertAdjacentHTML('beforeend', data["image/svg+xml"]);
+        } else if (data["text/plain"]) {
+            appendPlainText(target, data["text/plain"]);
+        }
+    }
+
+    // One nbformat output, or an iopub output message's content tagged with
+    // its output_type.
+    function appendOutput(container, out) {
+        var type = out.output_type;
+        if (type === "stream") {
+            appendStreamText(container, out.text || "", out.name);
+        } else if (type === "error") {
+            appendStreamText(container, errorText(out), "error");
+        } else if (type === "display_data" || type === "execute_result") {
+            var displayId = out.transient && out.transient.display_id;
+            appendMimeBundle(displayTarget(container, displayId), out.data || {});
+        }
+    }
+
+    // Views render purely from state.outputs: the server captures `with out:`
+    // output by msg_id and publishes the list, and kernel-side writes
+    // (append_stdout, outputs = ...) arrive the same way.
     function renderOutput(model) {
         var el = document.createElement("div");
         el.className = "widget-output";
-        renderOutputContents(model, el);
+        renderOutput.update(model, el);
         return el;
     }
+    // One .widget-output-item per output. Keeps the unchanged prefix, grows a
+    // trailing stream in place (terminal state and scroll survive), and
+    // re-renders from the first difference.
     renderOutput.update = function(model, el) {
-        // Only render from outputs state when it actually has content.
-        // When outputs is empty, leave innerHTML alone - it may contain
-        // content captured live via the msg_id mechanism (with out:).
-        // Explicit clearing is handled by the clear_output message handler.
-        var outputs = model.state.outputs || [];
-        if (outputs.length > 0) {
-            renderOutputContents(model, el);
-        }
-    };
-
-    function renderOutputContents(model, el) {
-        var outputs = model.state.outputs || [];
-        el.innerHTML = "";
-        for (var i = 0; i < outputs.length; i++) {
-            var output = outputs[i];
-            if (output.output_type === "stream") {
-                var text = (output.text || "").replace(/\n/g, "<br/>");
-                el.insertAdjacentHTML('beforeend', text);
-            } else if (output.output_type === "display_data" || output.output_type === "execute_result") {
-                var data = output.data || {};
-                if (data["text/html"]) {
-                    el.insertAdjacentHTML('beforeend', data["text/html"]);
-                    activateScripts(el);
-                    renderMathIn(el);
-                } else if (data["image/png"]) {
-                    el.insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,' + data["image/png"] + '">');
-                } else if (data["image/svg+xml"]) {
-                    el.insertAdjacentHTML('beforeend', data["image/svg+xml"]);
-                } else if (data["text/plain"]) {
-                    el.insertAdjacentHTML('beforeend', "<pre>" + data["text/plain"] + "</pre>");
-                }
-            } else if (output.output_type === "error") {
-                el.insertAdjacentHTML('beforeend', "<pre style='color:red;'>Error: " + (output.evalue || "") + "</pre>");
+        var outs = model.state.outputs || [];
+        var keys = outs.map(function(o) { return JSON.stringify(o); });
+        var shown = el._shownOutputs || { keys: [], outs: [] };
+        var n = 0;
+        while (n < shown.keys.length && n < keys.length && shown.keys[n] === keys[n]) n++;
+        var start = n;
+        if (n < shown.keys.length) {
+            if (n === shown.keys.length - 1 && n < outs.length && isStreamGrowth(shown.outs[n], outs[n])) {
+                appendStreamText(el.lastElementChild, outs[n].text.slice(shown.outs[n].text.length), outs[n].name);
+                start = n + 1;
+            } else {
+                while (el.children.length > n) el.removeChild(el.lastElementChild);
             }
         }
+        for (var i = start; i < outs.length; i++) {
+            var item = document.createElement("div");
+            item.className = "widget-output-item";
+            el.appendChild(item);
+            appendOutput(item, outs[i]);
+        }
+        el._shownOutputs = { keys: keys, outs: outs };
+    };
+
+    function isStreamGrowth(prev, next) {
+        return prev.output_type === "stream" && next.output_type === "stream" &&
+            prev.name === next.name && typeof next.text === "string" &&
+            next.text.length > (prev.text || "").length &&
+            next.text.lastIndexOf(prev.text || "", 0) === 0;
     }
 
     function handleCustomMessage(model, content, buffersBase64) {
@@ -1403,71 +2118,30 @@
         }
     }
 
-    function appendOutputToWidget(model, msg) {
-        var msgType = msg.msg_type;
-        var content = msg.content;
-
-        for (var i = 0; i < model.views.length; i++) {
-            var el = model.views[i];
-            if (msgType === "stream") {
-                el.insertAdjacentHTML('beforeend', (content.text || "").replace(/\n/g, "<br/>"));
-            } else if (msgType === "display_data" || msgType === "execute_result") {
-                var data = content.data || {};
-                if (data["text/html"]) {
-                    el.insertAdjacentHTML('beforeend', data["text/html"]);
-                    activateScripts(el);
-                    renderMathIn(el);
-                } else if (data["image/png"]) {
-                    el.insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,' + data["image/png"] + '">');
-                } else if (data["image/svg+xml"]) {
-                    el.insertAdjacentHTML('beforeend', data["image/svg+xml"]);
-                } else if (data["text/plain"]) {
-                    el.insertAdjacentHTML('beforeend', "<pre>" + data["text/plain"] + "</pre>");
-                }
-            } else if (msgType === "error") {
-                el.insertAdjacentHTML('beforeend', "<pre style='color:red;'>Error: " + (content.evalue || "") + "</pre>");
-            }
-        }
-    }
-
     function routeOrphanedOutput(commId, msg) {
         // Route output from a widget callback to the jupyter-output div of
         // the cell containing the widget that triggered the callback.
         var model = widgetModels[commId];
-        if (!model || model.views.length === 0) return;
+        if (!model) return;
+        var views = pruneViews(model);
+        if (views.length === 0) return;
 
-        // Walk up from the widget's first view to find the cell
-        var cell = model.views[0].closest('.jupyter-cell');
+        // Walk up from the widget's first live view to find the cell
+        var cell = views[0].closest('.jupyter-cell');
         if (!cell) return;
 
         var outputArea = cell.querySelector('.jupyter-output');
         if (!outputArea) return;
 
         outputArea.style.display = "block";
-
-        var msgType = msg.msg_type;
-        var content = msg.content;
-        if (msgType === "stream") {
-            outputArea.insertAdjacentHTML('beforeend', (content.text || "").replace(/\n/g, "<br/>"));
-        } else if (msgType === "display_data" || msgType === "execute_result") {
-            var data = content.data || {};
-            if (data["text/html"]) {
-                outputArea.insertAdjacentHTML('beforeend', data["text/html"]);
-                activateScripts(outputArea);
-                renderMathIn(outputArea);
-            } else if (data["image/png"]) {
-                outputArea.insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,' + data["image/png"] + '">');
-            } else if (data["image/svg+xml"]) {
-                outputArea.insertAdjacentHTML('beforeend', data["image/svg+xml"]);
-            } else if (data["text/plain"]) {
-                outputArea.insertAdjacentHTML('beforeend', "<pre>" + data["text/plain"] + "</pre>");
-            }
-        } else if (msgType === "error") {
-            outputArea.insertAdjacentHTML('beforeend', "<pre style='color:red;'>Error: " + (content.evalue || "") + "</pre>");
-        }
+        appendOutput(outputArea, Object.assign({ output_type: msg.msg_type }, msg.content));
     }
 
     // --- MPLCanvas (ipympl) ---
+    // A frame request older than this stops blocking new ones (its frame can
+    // be lost to a kernel restart or a failed draw).
+    var MPL_FRAME_TIMEOUT_MS = 2000;
+
     function handleMPLCustomMessage(model, content, buffersBase64) {
         // content comes as a JSON string from ipympl's send({'data': json_str})
         var data;
@@ -1485,7 +2159,11 @@
         }
 
         if (data.type === 'draw') {
-            // Backend sent draw_idle notification - echo it back to trigger actual render
+            // draw_idle notice: request a frame unless one is outstanding. The
+            // kernel answers requests in order, so a notice arriving before the
+            // outstanding frame is already covered by it.
+            if (model._mplFrameRequested && Date.now() - model._mplFrameRequested < MPL_FRAME_TIMEOUT_MS) return;
+            model._mplFrameRequested = Date.now();
             sendMPLEvent(model.comm_id, {type: 'draw'});
             return;
         }
@@ -1511,6 +2189,7 @@
 
         if (data.type === 'binary' && buffersBase64 && buffersBase64.length > 0) {
             // Canvas image data - draw PNG onto the canvas
+            model._mplFrameRequested = 0;
             for (var i = 0; i < model.views.length; i++) {
                 drawMPLImage(model, model.views[i], buffersBase64[0]);
             }
@@ -1580,8 +2259,6 @@
             }
             ctx.drawImage(img, 0, 0);
             URL.revokeObjectURL(img.src);
-            // Acknowledge receipt so kernel sends next frame
-            sendMPLEvent(model.comm_id, {type: 'ack'});
         };
         // Convert base64 to blob URL
         var binary = atob(base64Data);
@@ -1717,9 +2394,6 @@
         }
 
         // Mouse event handlers
-        var throttle = model.state.pan_zoom_throttle || 33;
-        var lastMotion = 0;
-
         function getModifiers(e) {
             var mods = [];
             if (e.shiftKey) mods.push('shift');
@@ -1743,26 +2417,28 @@
             };
         }
 
+        var flushMotion = bindMPLMotion(model, topCanvas, function(e) {
+            return getMouseEvent(e, 'motion_notify');
+        });
+
         topCanvas.addEventListener('mousedown', function(e) {
             e.preventDefault();
+            // preventDefault also cancels focus-on-click; key events need it.
+            topCanvas.focus({preventScroll: true});
+            flushMotion();
             sendMPLEvent(model.comm_id, getMouseEvent(e, 'button_press'));
         });
 
         topCanvas.addEventListener('mouseup', function(e) {
             e.preventDefault();
+            flushMotion();
             sendMPLEvent(model.comm_id, getMouseEvent(e, 'button_release'));
         });
 
         topCanvas.addEventListener('dblclick', function(e) {
             e.preventDefault();
+            flushMotion();
             sendMPLEvent(model.comm_id, getMouseEvent(e, 'dblclick'));
-        });
-
-        topCanvas.addEventListener('mousemove', function(e) {
-            var now = Date.now();
-            if (now - lastMotion < throttle) return;
-            lastMotion = now;
-            sendMPLEvent(model.comm_id, getMouseEvent(e, 'motion_notify'));
         });
 
         topCanvas.addEventListener('mouseenter', function(e) {
@@ -1770,6 +2446,7 @@
         });
 
         topCanvas.addEventListener('mouseleave', function(e) {
+            flushMotion();
             sendMPLEvent(model.comm_id, getMouseEvent(e, 'figure_leave'));
         });
 
@@ -1783,12 +2460,7 @@
 
         // Keyboard events on the canvas
         topCanvas.tabIndex = 0;
-        topCanvas.addEventListener('keydown', function(e) {
-            sendMPLEvent(model.comm_id, {type: 'key_press', key: e.key, guiEvent: {}});
-        });
-        topCanvas.addEventListener('keyup', function(e) {
-            sendMPLEvent(model.comm_id, {type: 'key_release', key: e.key, guiEvent: {}});
-        });
+        bindMPLKeys(model, topCanvas);
 
         // If we have a _data_url fallback (late-joiner), render it
         if (model.state._data_url && model.state._data_url !== false) {
@@ -1885,6 +2557,62 @@
         });
     }
 
+    // Mouse moves go out at most once per pan_zoom_throttle ms; the latest
+    // move in a window is sent when the window ends, so the kernel always gets
+    // the final position. Returns flush(), which sends a held move now; call
+    // it before a button or leave event to keep the order.
+    function bindMPLMotion(model, canvas, toEvent) {
+        var held = null, timer = 0, last = 0;
+        function flush() {
+            if (timer) { clearTimeout(timer); timer = 0; }
+            if (!held) return;
+            var evt = held;
+            held = null;
+            last = Date.now();
+            sendMPLEvent(model.comm_id, evt);
+        }
+        canvas.addEventListener("mousemove", function(e) {
+            var ms = model.state.pan_zoom_throttle;
+            var wait = (ms == null ? 33 : ms) - (Date.now() - last);
+            held = toEvent(e);
+            if (wait <= 0) flush();
+            else if (!timer) timer = setTimeout(flush, wait);
+        });
+        return flush;
+    }
+
+    // matplotlib parses keys as "[ctrl+|alt+|shift+]k<KeyboardEvent.key>"
+    // (one modifier, as ipympl sends). Keys stay on the canvas (no page
+    // shortcuts or browser defaults) except Tab, so focus can still leave;
+    // auto-repeats of a held key are dropped.
+    function mplKeyName(e) {
+        var mod = e.ctrlKey && e.key !== "Control" ? "ctrl+"
+            : e.altKey && e.key !== "Alt" ? "alt+"
+            : e.shiftKey && e.key !== "Shift" ? "shift+" : "";
+        return mod + "k" + e.key;
+    }
+
+    function bindMPLKeys(model, canvas) {
+        var held = null;
+        function handler(type) {
+            return function(e) {
+                if (e.key === "Tab") return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (type === "key_press") {
+                    if (e.key === held) return;
+                    held = e.key;
+                } else {
+                    held = null;
+                }
+                sendMPLEvent(model.comm_id, {type: type, key: mplKeyName(e), guiEvent: {}});
+            };
+        }
+        canvas.addEventListener("keydown", handler("key_press"));
+        canvas.addEventListener("keyup", handler("key_release"));
+        canvas.addEventListener("blur", function() { held = null; });
+    }
+
     // --- MPL Toolbar ---
     function renderMPLToolbar(model) {
         var el = document.createElement('div');
@@ -1913,7 +2641,10 @@
             var btn = document.createElement('button');
             btn.className = 'mpl-toolbar-btn';
             btn.title = tooltip;
-            btn.textContent = getToolbarIcon(iconName, actionName);
+            // ipympl names are FA4 (floppy-o, square-o, arrows): the v4 shims map them.
+            var icon = widgetIcon(iconName ? iconName + " fw" : "");
+            if (icon) btn.appendChild(icon);
+            else btn.textContent = actionName;
             btn.dataset.action = actionName;
 
             (function(action, button) {
@@ -1948,196 +2679,81 @@
         }
     };
 
-    function getToolbarIcon(iconName, actionName) {
-        var icons = {
-            'home': '\u2302',
-            'arrow-left': '\u25C0',
-            'arrow-right': '\u25B6',
-            'arrows': '\u2725',
-            'square-o': '\uD83D\uDD0D',
-            'floppy-o': '\u2B07'
-        };
-        return icons[iconName] || actionName || iconName;
-    }
-
-    // --- VBox ---
-    function renderVBox(model) {
+    // --- Box / HBox / VBox / GridBox ---
+    // Children are rebuilt only when the children list changes, so layout,
+    // style and class updates on the box leave the child views alone.
+    function renderBoxView(model, className) {
         var el = document.createElement("div");
-        el.className = "widget-vbox";
-
-        var children = model.state.children || [];
-        for (var i = 0; i < children.length; i++) {
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, el);
-        }
+        el.className = className;
+        syncBoxChildren(model, el);
         return el;
     }
-    renderVBox.update = function(model, el) {
+    function syncBoxChildren(model, el) {
+        var children = model.state.children || [];
+        var key = children.join(",");
+        if (el._childKey === key) return;
+        el._childKey = key;
         el.innerHTML = "";
-        // Remove old views from child models
-        var children = model.state.children || [];
         for (var i = 0; i < children.length; i++) {
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, el);
+            renderWidgetView(children[i].replace("IPY_MODEL_", ""), el);
         }
-    };
-
-    // --- HBox ---
-    function renderHBox(model) {
-        var el = document.createElement("div");
-        el.className = "widget-hbox";
-
-        var children = model.state.children || [];
-        for (var i = 0; i < children.length; i++) {
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, el);
-        }
-        return el;
     }
-    renderHBox.update = renderVBox.update;
+    function renderBox(model) { return renderBoxView(model, "widget-box"); }
+    function renderVBox(model) { return renderBoxView(model, "widget-vbox"); }
+    function renderHBox(model) { return renderBoxView(model, "widget-hbox"); }
+    function renderGridBox(model) { return renderBoxView(model, "widget-gridbox"); }
+    renderBox.update = renderVBox.update = renderHBox.update = renderGridBox.update = syncBoxChildren;
 
     // --- RadioButtons ---
+    // Radio group names are per view: views of one model sharing a name would
+    // form a single browser group and uncheck each other.
+    var _radioGroupSeq = 0;
     function renderRadioButtons(model) {
         var el = document.createElement("div");
         el.className = "widget-radiobuttons";
+        el._radioName = "widget-radio-" + (++_radioGroupSeq);
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var group = document.createElement("div");
         group.className = "widget-radio-group";
-        var options = model.state._options_labels || [];
-        var groupName = "radio_" + model.comm_id;
-        for (var i = 0; i < options.length; i++) {
-            var lbl = document.createElement("label");
-            lbl.className = "widget-radio-item";
-            var radio = document.createElement("input");
-            radio.type = "radio";
-            radio.name = groupName;
-            radio.value = i;
-            if (model.state.index != null && i === model.state.index) radio.checked = true;
-            if (model.state.disabled) radio.disabled = true;
-            (function(idx) {
-                radio.addEventListener("change", function() {
-                    model.state.index = idx;
-                    sendStateUpdate(model.comm_id, {index: idx});
-                    syncOtherViews(model, el);
-                });
-            })(i);
-            var span = document.createElement("span");
-            span.textContent = options[i];
-            lbl.appendChild(radio);
-            lbl.appendChild(span);
-            group.appendChild(lbl);
-        }
-
-        el.appendChild(label);
-        el.appendChild(group);
-        return el;
-    }
-    renderRadioButtons.update = function(model, el) {
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        var radios = el.querySelectorAll("input[type=radio]");
-        for (var i = 0; i < radios.length; i++) {
-            radios[i].checked = (model.state.index === i);
-            radios[i].disabled = model.state.disabled || false;
-        }
-    };
-
-    // --- Select ---
-    function renderSelect(model) {
-        var el = document.createElement("div");
-        el.className = "widget-select";
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var select = document.createElement("select");
-        select.size = model.state.rows || 5;
-        if (model.state.disabled) select.disabled = true;
-
-        var options = model.state._options_labels || [];
-        for (var i = 0; i < options.length; i++) {
-            var o = document.createElement("option");
-            o.value = i;
-            o.textContent = options[i];
-            if (model.state.index != null && i === model.state.index) o.selected = true;
-            select.appendChild(o);
-        }
-
-        select.addEventListener("change", function() {
-            var idx = select.selectedIndex;
+        group.addEventListener("change", function(e) {
+            var idx = +e.target.value;
             model.state.index = idx;
             sendStateUpdate(model.comm_id, {index: idx});
             syncOtherViews(model, el);
         });
 
         el.appendChild(label);
-        el.appendChild(select);
+        el.appendChild(group);
+        renderRadioButtons.update(model, el);
         return el;
     }
-    renderSelect.update = function(model, el) {
-        var select = el.querySelector("select");
-        if (select && model.state.index != null) {
-            select.selectedIndex = model.state.index;
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (select) select.disabled = model.state.disabled || false;
-    };
-
-    // --- SelectMultiple ---
-    function renderSelectMultiple(model) {
-        var el = document.createElement("div");
-        el.className = "widget-selectmultiple";
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var select = document.createElement("select");
-        select.multiple = true;
-        select.size = model.state.rows || 5;
-        if (model.state.disabled) select.disabled = true;
-
-        var options = model.state._options_labels || [];
-        var selectedIndices = model.state.index || [];
-        for (var i = 0; i < options.length; i++) {
-            var o = document.createElement("option");
-            o.value = i;
-            o.textContent = options[i];
-            if (selectedIndices.indexOf(i) !== -1) o.selected = true;
-            select.appendChild(o);
-        }
-
-        select.addEventListener("change", function() {
-            var indices = [];
-            for (var j = 0; j < select.options.length; j++) {
-                if (select.options[j].selected) indices.push(j);
-            }
-            model.state.index = indices;
-            sendStateUpdate(model.comm_id, {index: indices});
-            syncOtherViews(model, el);
-        });
-
-        el.appendChild(label);
-        el.appendChild(select);
-        return el;
-    }
-    renderSelectMultiple.update = function(model, el) {
-        var select = el.querySelector("select");
-        var selectedIndices = model.state.index || [];
-        if (select && document.activeElement !== select) {
-            for (var i = 0; i < select.options.length; i++) {
-                select.options[i].selected = (selectedIndices.indexOf(i) !== -1);
+    renderRadioButtons.update = function(model, el) {
+        var s = model.state, group = el.querySelector(":scope > .widget-radio-group");
+        if (optionsChanged(el, s._options_labels)) {
+            group.textContent = "";
+            var labels = s._options_labels || [];
+            for (var i = 0; i < labels.length; i++) {
+                var item = document.createElement("label");
+                item.className = "widget-radio-item";
+                var radio = document.createElement("input");
+                radio.type = "radio";
+                radio.name = el._radioName;
+                radio.value = i;
+                var text = document.createElement("span");
+                text.textContent = labels[i];
+                item.appendChild(radio);
+                item.appendChild(text);
+                group.appendChild(item);
             }
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (select) select.disabled = model.state.disabled || false;
+        var radios = group.querySelectorAll("input[type=radio]");
+        for (var j = 0; j < radios.length; j++) {
+            radios[j].checked = s.index === j;
+            radios[j].disabled = !!s.disabled;
+        }
     };
 
     // --- ToggleButtons ---
@@ -2147,47 +2763,42 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var group = document.createElement("div");
         group.className = "widget-togglebutton-group";
-        var options = model.state._options_labels || [];
-        var icons = model.state.icons || [];
-        var tooltips = model.state.tooltips || [];
-
-        for (var i = 0; i < options.length; i++) {
-            var btn = document.createElement("button");
-            btn.className = "widget-toggle";
-            btn.textContent = (icons[i] ? icons[i] + " " : "") + options[i];
-            btn.title = tooltips[i] || "";
-            btn.setAttribute("aria-pressed", model.state.index === i ? "true" : "false");
-            if (model.state.disabled) btn.disabled = true;
-            if (model.state.button_style) btn.dataset.buttonStyle = model.state.button_style;
-            (function(idx) {
-                btn.addEventListener("click", function() {
-                    model.state.index = idx;
-                    var btns = group.querySelectorAll(".widget-toggle");
-                    for (var j = 0; j < btns.length; j++) {
-                        btns[j].setAttribute("aria-pressed", j === idx ? "true" : "false");
-                    }
-                    sendStateUpdate(model.comm_id, {index: idx});
-                    syncOtherViews(model, el);
-                });
-            })(i);
-            group.appendChild(btn);
-        }
+        group.addEventListener("click", function(e) {
+            var btn = e.target.closest(".widget-toggle");
+            if (!btn) return;
+            var idx = +btn.dataset.index;
+            model.state.index = idx;
+            sendStateUpdate(model.comm_id, {index: idx});
+            renderToggleButtons.update(model, el);
+            syncOtherViews(model, el);
+        });
 
         el.appendChild(label);
         el.appendChild(group);
+        renderToggleButtons.update(model, el);
         return el;
     }
     renderToggleButtons.update = function(model, el) {
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        var btns = el.querySelectorAll(".widget-togglebutton-group .widget-toggle");
-        for (var i = 0; i < btns.length; i++) {
-            btns[i].setAttribute("aria-pressed", model.state.index === i ? "true" : "false");
-            btns[i].disabled = model.state.disabled || false;
+        var s = model.state, group = el.querySelector(":scope > .widget-togglebutton-group");
+        if (optionsChanged(el, [s._options_labels, s.icons, s.tooltips])) {
+            group.textContent = "";
+            var labels = s._options_labels || [], icons = s.icons || [], tips = s.tooltips || [];
+            for (var i = 0; i < labels.length; i++) {
+                var btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "widget-toggle";
+                btn.dataset.index = i;
+                setButtonContent(btn, icons[i], labels[i]);
+                if (tips[i]) btn.title = tips[i];
+                group.appendChild(btn);
+            }
+        }
+        for (var j = 0; j < group.children.length; j++) {
+            group.children[j].setAttribute("aria-pressed", s.index === j ? "true" : "false");
+            group.children[j].disabled = !!s.disabled;
         }
     };
 
@@ -2198,18 +2809,13 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "number";
-        input.value = model.state.value != null ? model.state.value : 0;
-        input.min = model.state.min != null ? model.state.min : 0;
-        input.max = model.state.max != null ? model.state.max : 100;
-        input.step = model.state.step != null ? model.state.step : 1;
-        if (model.state.disabled) input.disabled = true;
 
         input.addEventListener("change", function() {
             var val = parseInt(input.value);
+            if (isNaN(val)) { input.value = model.state.value; return; }
             var mn = model.state.min != null ? model.state.min : 0;
             var mx = model.state.max != null ? model.state.max : 100;
             val = Math.min(mx, Math.max(mn, val));
@@ -2221,17 +2827,10 @@
 
         el.appendChild(label);
         el.appendChild(input);
+        updateNumberInput(model, el);
         return el;
     }
-    renderBoundedIntText.update = function(model, el) {
-        var input = el.querySelector("input[type=number]");
-        if (input && document.activeElement !== input) {
-            input.value = model.state.value != null ? model.state.value : 0;
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
-    };
+    renderBoundedIntText.update = updateNumberInput;
 
     // --- BoundedFloatText ---
     function renderBoundedFloatText(model) {
@@ -2240,18 +2839,13 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "number";
-        input.value = model.state.value != null ? model.state.value : 0.0;
-        input.min = model.state.min != null ? model.state.min : 0.0;
-        input.max = model.state.max != null ? model.state.max : 100.0;
-        input.step = model.state.step != null ? model.state.step : 0.01;
-        if (model.state.disabled) input.disabled = true;
 
         input.addEventListener("change", function() {
             var val = parseFloat(input.value);
+            if (isNaN(val)) { input.value = model.state.value; return; }
             var mn = model.state.min != null ? model.state.min : 0.0;
             var mx = model.state.max != null ? model.state.max : 100.0;
             val = Math.min(mx, Math.max(mn, val));
@@ -2263,17 +2857,10 @@
 
         el.appendChild(label);
         el.appendChild(input);
+        updateNumberInput(model, el);
         return el;
     }
-    renderBoundedFloatText.update = function(model, el) {
-        var input = el.querySelector("input[type=number]");
-        if (input && document.activeElement !== input) {
-            input.value = model.state.value != null ? model.state.value : 0.0;
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
-    };
+    renderBoundedFloatText.update = updateNumberInput;
 
     // --- Password ---
     function renderPassword(model) {
@@ -2282,7 +2869,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
         input.type = "password";
@@ -2290,19 +2876,7 @@
         input.placeholder = model.state.placeholder || "";
         if (model.state.disabled) input.disabled = true;
 
-        if (model.state.continuous_update !== false) {
-            input.addEventListener("input", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        } else {
-            input.addEventListener("change", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        }
+        bindTextInput(model, el, input, {submit: true});
 
         el.appendChild(label);
         el.appendChild(input);
@@ -2313,65 +2887,57 @@
         if (input && document.activeElement !== input) {
             input.value = model.state.value || "";
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
         if (input) input.disabled = model.state.disabled || false;
     };
 
     // --- Combobox ---
+    // A Text with suggestions (.options, not _options_labels). The kernel
+    // accepts any value, so ensure_option is enforced here as in JupyterLab:
+    // only listed options are sent, other text is marked invalid.
+    function comboboxAccepts(model, value) {
+        return !model.state.ensure_option || (model.state.options || []).indexOf(value) !== -1;
+    }
+
     function renderCombobox(model) {
         var el = document.createElement("div");
         el.className = "widget-combobox";
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
-        var listId = "datalist_" + model.comm_id;
         var input = document.createElement("input");
         input.type = "text";
         input.value = model.state.value || "";
         input.placeholder = model.state.placeholder || "";
-        input.setAttribute("list", listId);
-        if (model.state.disabled) input.disabled = true;
+        input.setAttribute("list", "datalist_" + model.comm_id);
+        bindTextInput(model, el, input, {submit: true, accept: function(v) { return comboboxAccepts(model, v); }});
+        input.addEventListener("input", function() {
+            input.classList.toggle("widget-input-invalid", !comboboxAccepts(model, input.value));
+        });
 
         var datalist = document.createElement("datalist");
-        datalist.id = listId;
-        // Combobox extends Text, not a Selection widget - options are in .options, not ._options_labels
-        var options = model.state.options || [];
-        for (var i = 0; i < options.length; i++) {
-            var o = document.createElement("option");
-            o.value = options[i];
-            datalist.appendChild(o);
-        }
-
-        if (model.state.continuous_update !== false) {
-            input.addEventListener("input", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        } else {
-            input.addEventListener("change", function() {
-                model.state.value = input.value;
-                sendStateUpdate(model.comm_id, {value: input.value});
-                syncOtherViews(model, el);
-            });
-        }
+        datalist.id = "datalist_" + model.comm_id;
 
         el.appendChild(label);
         el.appendChild(input);
         el.appendChild(datalist);
+        renderCombobox.update(model, el);
         return el;
     }
     renderCombobox.update = function(model, el) {
-        var input = el.querySelector("input[type=text]");
-        if (input && document.activeElement !== input) {
-            input.value = model.state.value || "";
+        var s = model.state, input = el.querySelector("input[type=text]"), datalist = el.querySelector("datalist");
+        if (optionsChanged(el, s.options)) {
+            datalist.textContent = "";
+            var options = s.options || [];
+            for (var i = 0; i < options.length; i++) {
+                var o = document.createElement("option");
+                o.value = options[i];
+                datalist.appendChild(o);
+            }
         }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
+        if (document.activeElement !== input) input.value = s.value || "";
+        input.disabled = !!s.disabled;
+        input.classList.toggle("widget-input-invalid", !comboboxAccepts(model, input.value));
     };
 
     // --- ColorPicker ---
@@ -2381,7 +2947,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var colorInput = document.createElement("input");
         colorInput.type = "color";
@@ -2415,379 +2980,301 @@
         }
         var hex = el.querySelector(".widget-color-hex");
         if (hex) hex.textContent = model.state.value || "#000000";
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
         if (colorInput) colorInput.disabled = model.state.disabled || false;
     };
 
-    // --- DatePicker ---
-    function renderDatePicker(model) {
+    // --- DatePicker / TimePicker / DatetimePicker / NaiveDatetimePicker ---
+    // Wire format (ipywidgets trait_types): JS Date constructor fields with
+    // 0-based months; times carry milliseconds. DatetimeModel values are UTC
+    // (shown in browser-local time, as JupyterLab does); naive ones are wall
+    // clock as-is. min/max use the same format.
+    function pad2(n) { return String(n).padStart(2, "0"); }
+
+    function dateJsonToInput(v) {
+        return v ? String(v.year).padStart(4, "0") + "-" + pad2(v.month + 1) + "-" + pad2(v.date) : "";
+    }
+    function dateInputToJson(s) {
+        var m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(s || "");
+        return m ? { year: +m[1], month: m[2] - 1, date: +m[3] } : null;
+    }
+    function timeJsonToInput(v, withSeconds) {
+        if (!v) return "";
+        var ms = Math.round(v.milliseconds || 0);
+        var t = pad2(v.hours) + ":" + pad2(v.minutes);
+        if (withSeconds || v.seconds || ms) t += ":" + pad2(v.seconds || 0);
+        if (ms) t += "." + String(ms).padStart(3, "0");
+        return t;
+    }
+    function timeInputToJson(s) {
+        var m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s || "");
+        if (!m) return null;
+        return { hours: +m[1], minutes: +m[2], seconds: +(m[3] || 0),
+                 milliseconds: m[4] ? +(m[4] + "00").slice(0, 3) : 0 };
+    }
+    function dateFields(d, utc) {
+        return utc
+            ? { year: d.getUTCFullYear(), month: d.getUTCMonth(), date: d.getUTCDate(), hours: d.getUTCHours(),
+                minutes: d.getUTCMinutes(), seconds: d.getUTCSeconds(), milliseconds: d.getUTCMilliseconds() }
+            : { year: d.getFullYear(), month: d.getMonth(), date: d.getDate(), hours: d.getHours(),
+                minutes: d.getMinutes(), seconds: d.getSeconds(), milliseconds: d.getMilliseconds() };
+    }
+    function datetimeJsonToInput(v, utc) {
+        if (!v) return "";
+        if (utc) {
+            var d = new Date(0);
+            d.setUTCFullYear(v.year, v.month, v.date);
+            d.setUTCHours(v.hours, v.minutes, v.seconds, v.milliseconds || 0);
+            v = dateFields(d, false);
+        }
+        return dateJsonToInput(v) + "T" + timeJsonToInput(v, true);
+    }
+    function datetimeInputToJson(s, utc) {
+        var i = (s || "").indexOf("T");
+        if (i < 0) return null;
+        var date = dateInputToJson(s.slice(0, i)), time = timeInputToJson(s.slice(i + 1));
+        if (!date || !time) return null;
+        var v = Object.assign(date, time);
+        if (!utc) return v;
+        var d = new Date(0);
+        d.setFullYear(v.year, v.month, v.date);
+        d.setHours(v.hours, v.minutes, v.seconds, v.milliseconds);
+        return dateFields(d, true);
+    }
+
+    var DATETIME_KINDS = {
+        DatePickerModel:    { type: "date", cls: "widget-datepicker",
+                              toInput: dateJsonToInput, fromInput: dateInputToJson },
+        TimeModel:          { type: "time", cls: "widget-timepicker",
+                              toInput: function(v, step) { return timeJsonToInput(v, step < 60); },
+                              fromInput: timeInputToJson },
+        DatetimeModel:      { type: "datetime-local", cls: "widget-datetimepicker",
+                              toInput: function(v) { return datetimeJsonToInput(v, true); },
+                              fromInput: function(s) { return datetimeInputToJson(s, true); } },
+        NaiveDatetimeModel: { type: "datetime-local", cls: "widget-datetimepicker",
+                              toInput: function(v) { return datetimeJsonToInput(v, false); },
+                              fromInput: function(s) { return datetimeInputToJson(s, false); } }
+    };
+    DATETIME_KINDS.DateModel = DATETIME_KINDS.DatePickerModel;
+    DATETIME_KINDS.TimePickerModel = DATETIME_KINDS.TimeModel;
+
+    function renderDateTime(model) {
+        var kind = DATETIME_KINDS[model.model_name];
         var el = document.createElement("div");
-        el.className = "widget-datepicker";
+        el.className = kind.cls;
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var input = document.createElement("input");
-        input.type = "date";
-        if (model.state.disabled) input.disabled = true;
-
-        // Convert {year, month, date} to YYYY-MM-DD
-        var val = model.state.value;
-        if (val && val.year != null) {
-            var mm = String(val.month).padStart(2, "0");
-            var dd = String(val.date).padStart(2, "0");
-            input.value = val.year + "-" + mm + "-" + dd;
-        }
-
+        input.type = kind.type;
         input.addEventListener("change", function() {
-            if (input.value) {
-                var parts = input.value.split("-");
-                var dateObj = {year: parseInt(parts[0]), month: parseInt(parts[1]), date: parseInt(parts[2])};
-                model.state.value = dateObj;
-                sendStateUpdate(model.comm_id, {value: dateObj});
-            } else {
-                model.state.value = null;
-                sendStateUpdate(model.comm_id, {value: null});
-            }
+            var value = kind.fromInput(input.value);
+            if (value === null && input.value) return;   // partial entry
+            model.state.value = value;
+            sendStateUpdate(model.comm_id, { value: value });
             syncOtherViews(model, el);
         });
 
         el.appendChild(label);
         el.appendChild(input);
+        renderDateTime.update(model, el);
         return el;
     }
-    renderDatePicker.update = function(model, el) {
-        var input = el.querySelector("input[type=date]");
-        if (input && document.activeElement !== input) {
-            var val = model.state.value;
-            if (val && val.year != null) {
-                var mm = String(val.month).padStart(2, "0");
-                var dd = String(val.date).padStart(2, "0");
-                input.value = val.year + "-" + mm + "-" + dd;
-            } else {
-                input.value = "";
-            }
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
+    renderDateTime.update = function(model, el) {
+        var kind = DATETIME_KINDS[model.model_name];
+        var s = model.state;
+        var input = el.querySelector("input");
+        // Datetimes carry seconds, so allow them; dates step in days, times in seconds.
+        var step = s.step != null ? s.step : (kind.type === "datetime-local" ? 1 : "");
+        input.step = step;
+        input.min = kind.toInput(s.min, step);
+        input.max = kind.toInput(s.max, step);
+        if (document.activeElement !== input) input.value = kind.toInput(s.value, step);
+        input.disabled = !!s.disabled;
     };
 
-    // --- TimePicker ---
-    function renderTimePicker(model) {
+    // --- TagsInput / ColorsInput / IntsInput / FloatsInput ---
+    // Chips plus a trailing text input. Enter adds (text and color tags also
+    // on "," and split a comma-separated entry; numbers keep "," as grouping),
+    // Backspace on an empty input removes the last tag, x removes one, drag
+    // and drop reorders. Entries must satisfy allowed_tags, allow_duplicates,
+    // min/max (numbers) and be valid CSS colors (ColorsInput); a rejected entry
+    // stays in the input, marked invalid.
+    var TAG_KINDS = {
+        TagsInputModel:   { cls: "widget-tagsinput" },
+        ColorsInputModel: { cls: "widget-tagsinput widget-colorsinput", color: true },
+        IntsInputModel:   { cls: "widget-tagsinput widget-intsinput", number: true, int: true },
+        FloatsInputModel: { cls: "widget-tagsinput widget-floatsinput", number: true }
+    };
+    var _tagListSeq = 0;
+
+    function tagText(kind, model, v) {
+        return kind.number ? numberFormatter(model.state.format || (kind.int ? "d" : ".1f"))(v) : String(v);
+    }
+
+    // The tag value for an entry, or undefined when it is not acceptable
+    // next to `current` tags.
+    function tagValue(kind, model, text, current) {
+        var s = model.state, v = String(text).trim();
+        if (!v) return undefined;
+        if (kind.number) {
+            v = parseReadoutNumber(v);
+            if (!Number.isFinite(v) || (kind.int && !Number.isInteger(v))) return undefined;
+            if ((s.min != null && v < s.min) || (s.max != null && v > s.max)) return undefined;
+        } else if (kind.color && !(window.CSS && CSS.supports("color", v))) {
+            return undefined;
+        }
+        var allowed = s.allowed_tags || [];
+        if (allowed.length && allowed.indexOf(v) === -1) return undefined;
+        if (!s.allow_duplicates && current.indexOf(v) !== -1) return undefined;
+        return v;
+    }
+
+    function setTags(kind, model, el, value) {
+        model.state.value = value;
+        sendStateUpdate(model.comm_id, { value: value });
+        syncOtherViews(model, el);
+        renderTagsInput.update(model, el);
+    }
+
+    function addTagsFromInput(kind, model, el) {
+        var input = el._tagInput;
+        var current = (model.state.value || []).slice(), rejected = [];
+        var entries = kind.number ? [input.value] : input.value.split(",");
+        for (var i = 0; i < entries.length; i++) {
+            if (!entries[i].trim()) continue;
+            var v = tagValue(kind, model, entries[i], current);
+            if (v === undefined) rejected.push(entries[i].trim());
+            else current.push(v);
+        }
+        input.value = rejected.join(", ");
+        input.classList.toggle("widget-tag-input-invalid", rejected.length > 0);
+        if (current.length !== (model.state.value || []).length) setTags(kind, model, el, current);
+    }
+
+    // Drop on a chip inserts before it; drop elsewhere in the box appends.
+    function moveTag(kind, model, el, from, to) {
+        var value = (model.state.value || []).slice();
+        if (from < 0 || from >= value.length) return;
+        var item = value.splice(from, 1)[0];
+        if (to > from) to--;
+        value.splice(to, 0, item);
+        if (to !== from) setTags(kind, model, el, value);
+    }
+
+    function renderTagsInput(model) {
+        var kind = TAG_KINDS[model.model_name];
         var el = document.createElement("div");
-        el.className = "widget-timepicker";
+        el.className = kind.cls;
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
+        var box = document.createElement("div");
+        box.className = "widget-tags";
         var input = document.createElement("input");
-        input.type = "time";
-        input.step = "1"; // allow seconds
-        if (model.state.disabled) input.disabled = true;
+        input.type = "text";
+        input.className = "widget-tag-input";
+        var list = document.createElement("datalist");
+        list.id = "widget-tags-" + (++_tagListSeq);
+        input.setAttribute("list", list.id);
+        box.appendChild(input);
+        box.appendChild(list);
 
-        var val = model.state.value;
-        if (val && val.hours != null) {
-            var hh = String(val.hours).padStart(2, "0");
-            var mi = String(val.minutes || 0).padStart(2, "0");
-            var ss = String(val.seconds || 0).padStart(2, "0");
-            input.value = hh + ":" + mi + ":" + ss;
-        }
+        el.appendChild(label);
+        el.appendChild(box);
+        el._tagBox = box;
+        el._tagInput = input;
+        el._tagList = list;
 
-        input.addEventListener("change", function() {
-            if (input.value) {
-                var parts = input.value.split(":");
-                var timeObj = {hours: parseInt(parts[0]), minutes: parseInt(parts[1]), seconds: parseInt(parts[2] || 0), microseconds: 0};
-                model.state.value = timeObj;
-                sendStateUpdate(model.comm_id, {value: timeObj});
-            } else {
-                model.state.value = null;
-                sendStateUpdate(model.comm_id, {value: null});
+        box.addEventListener("click", function(e) {
+            var close = e.target.closest(".widget-tag-close");
+            if (close) {
+                var value = (model.state.value || []).slice();
+                value.splice(+close.parentNode.dataset.index, 1);
+                setTags(kind, model, el, value);
+            } else if (e.target === box) {
+                input.focus();
             }
-            syncOtherViews(model, el);
         });
-
-        el.appendChild(label);
-        el.appendChild(input);
-        return el;
-    }
-    renderTimePicker.update = function(model, el) {
-        var input = el.querySelector("input[type=time]");
-        if (input && document.activeElement !== input) {
-            var val = model.state.value;
-            if (val && val.hours != null) {
-                var hh = String(val.hours).padStart(2, "0");
-                var mi = String(val.minutes || 0).padStart(2, "0");
-                var ss = String(val.seconds || 0).padStart(2, "0");
-                input.value = hh + ":" + mi + ":" + ss;
-            } else {
-                input.value = "";
+        input.addEventListener("keydown", function(e) {
+            if (e.key === "Enter" || (e.key === "," && !kind.number)) {
+                e.preventDefault();
+                addTagsFromInput(kind, model, el);
+            } else if (e.key === "Backspace" && !input.value && (model.state.value || []).length) {
+                e.preventDefault();
+                setTags(kind, model, el, model.state.value.slice(0, -1));
             }
-        }
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        if (input) input.disabled = model.state.disabled || false;
-    };
-
-    // --- SelectionSlider ---
-    function renderSelectionSlider(model) {
-        var el = document.createElement("div");
-        el.className = "widget-selectionslider";
-
-        var options = model.state._options_labels || [];
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var slider = document.createElement("input");
-        slider.type = "range";
-        slider.min = 0;
-        slider.max = Math.max(0, options.length - 1);
-        slider.step = 1;
-        slider.value = model.state.index != null ? model.state.index : 0;
-        if (model.state.disabled) slider.disabled = true;
-        if (model.state.orientation === "vertical") {
-            el.classList.add("widget-vertical");
-        }
-
-        var readout = document.createElement("span");
-        readout.className = "widget-readout";
-        var idx = model.state.index != null ? model.state.index : 0;
-        readout.textContent = options[idx] || "";
-
-        slider.addEventListener("input", function() {
-            var val = parseInt(slider.value);
-            readout.textContent = options[val] || "";
-            model.state.index = val;
-            sendStateUpdate(model.comm_id, {index: val});
-            syncOtherViews(model, el);
         });
+        input.addEventListener("input", function() { input.classList.remove("widget-tag-input-invalid"); });
 
-        el.appendChild(label);
-        el.appendChild(slider);
-        el.appendChild(readout);
+        box.addEventListener("dragstart", function(e) {
+            var chip = e.target.closest(".widget-tag");
+            if (!chip) return;
+            el._dragFrom = +chip.dataset.index;
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", chip.textContent);
+        });
+        box.addEventListener("dragover", function(e) {
+            if (el._dragFrom == null) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+        });
+        box.addEventListener("drop", function(e) {
+            if (el._dragFrom == null) return;
+            e.preventDefault();
+            var chip = e.target.closest(".widget-tag");
+            var from = el._dragFrom;
+            el._dragFrom = null;
+            moveTag(kind, model, el, from, chip ? +chip.dataset.index : (model.state.value || []).length);
+        });
+        box.addEventListener("dragend", function() { el._dragFrom = null; });
+
+        renderTagsInput.update(model, el);
         return el;
     }
-    renderSelectionSlider.update = function(model, el) {
-        var slider = el.querySelector("input[type=range]");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        var options = model.state._options_labels || [];
-        if (slider && document.activeElement !== slider) {
-            slider.value = model.state.index != null ? model.state.index : 0;
-            slider.max = Math.max(0, options.length - 1);
+    renderTagsInput.update = function(model, el) {
+        var kind = TAG_KINDS[model.model_name];
+        var s = model.state, box = el._tagBox, input = el._tagInput;
+        var old = box.querySelectorAll(":scope > .widget-tag");
+        for (var i = 0; i < old.length; i++) box.removeChild(old[i]);
+        var value = s.value || [];
+        for (var j = 0; j < value.length; j++) {
+            var chip = document.createElement("span");
+            chip.className = "widget-tag";
+            chip.dataset.index = j;
+            chip.draggable = !s.disabled;
+            if (s.tag_style) chip.dataset.tagStyle = s.tag_style;
+            if (kind.color) {
+                var swatch = document.createElement("span");
+                swatch.className = "widget-tag-swatch";
+                swatch.style.backgroundColor = value[j];
+                chip.appendChild(swatch);
+            }
+            var text = document.createElement("span");
+            text.className = "widget-tag-text";
+            text.textContent = tagText(kind, model, value[j]);
+            chip.appendChild(text);
+            if (!s.disabled) {
+                var close = document.createElement("button");
+                close.type = "button";
+                close.className = "widget-tag-close";
+                close.textContent = "\u00d7";
+                close.title = "Remove";
+                chip.appendChild(close);
+            }
+            box.insertBefore(chip, input);
         }
-        var idx = model.state.index != null ? model.state.index : 0;
-        if (readout) readout.textContent = options[idx] || "";
-        if (label) label.textContent = model.state.description || "";
-        if (slider) slider.disabled = model.state.disabled || false;
-    };
-
-    // --- IntRangeSlider ---
-    function renderIntRangeSlider(model) {
-        var el = document.createElement("div");
-        el.className = "widget-intrangeslider";
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var rangeContainer = document.createElement("div");
-        rangeContainer.className = "widget-range-container";
-
-        var lo = document.createElement("input");
-        lo.type = "range";
-        lo.className = "widget-range-lo";
-        lo.min = model.state.min != null ? model.state.min : 0;
-        lo.max = model.state.max != null ? model.state.max : 100;
-        lo.step = model.state.step != null ? model.state.step : 1;
-        var vals = model.state.value || [25, 75];
-        lo.value = vals[0];
-        if (model.state.disabled) lo.disabled = true;
-
-        var hi = document.createElement("input");
-        hi.type = "range";
-        hi.className = "widget-range-hi";
-        hi.min = lo.min;
-        hi.max = lo.max;
-        hi.step = lo.step;
-        hi.value = vals[1];
-        if (model.state.disabled) hi.disabled = true;
-
-        var readout = document.createElement("span");
-        readout.className = "widget-readout";
-        readout.textContent = vals[0] + " - " + vals[1];
-
-        lo.addEventListener("input", function() {
-            if (parseInt(lo.value) > parseInt(hi.value)) lo.value = hi.value;
-            var pair = [parseInt(lo.value), parseInt(hi.value)];
-            readout.textContent = pair[0] + " - " + pair[1];
-            model.state.value = pair;
-            sendStateUpdate(model.comm_id, {value: pair});
-            syncOtherViews(model, el);
-        });
-        hi.addEventListener("input", function() {
-            if (parseInt(hi.value) < parseInt(lo.value)) hi.value = lo.value;
-            var pair = [parseInt(lo.value), parseInt(hi.value)];
-            readout.textContent = pair[0] + " - " + pair[1];
-            model.state.value = pair;
-            sendStateUpdate(model.comm_id, {value: pair});
-            syncOtherViews(model, el);
-        });
-
-        rangeContainer.appendChild(lo);
-        rangeContainer.appendChild(hi);
-        el.appendChild(label);
-        el.appendChild(rangeContainer);
-        el.appendChild(readout);
-        return el;
-    }
-    renderIntRangeSlider.update = function(model, el) {
-        var lo = el.querySelector(".widget-range-lo");
-        var hi = el.querySelector(".widget-range-hi");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        var vals = model.state.value || [25, 75];
-        if (lo && document.activeElement !== lo) lo.value = vals[0];
-        if (hi && document.activeElement !== hi) hi.value = vals[1];
-        if (readout) readout.textContent = vals[0] + " - " + vals[1];
-        if (label) label.textContent = model.state.description || "";
-        if (lo) lo.disabled = model.state.disabled || false;
-        if (hi) hi.disabled = model.state.disabled || false;
-    };
-
-    // --- FloatRangeSlider ---
-    function renderFloatRangeSlider(model) {
-        var el = document.createElement("div");
-        el.className = "widget-floatrangeslider";
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        var rangeContainer = document.createElement("div");
-        rangeContainer.className = "widget-range-container";
-
-        var lo = document.createElement("input");
-        lo.type = "range";
-        lo.className = "widget-range-lo";
-        lo.min = model.state.min != null ? model.state.min : 0.0;
-        lo.max = model.state.max != null ? model.state.max : 1.0;
-        lo.step = model.state.step != null ? model.state.step : 0.01;
-        var vals = model.state.value || [0.25, 0.75];
-        lo.value = vals[0];
-        if (model.state.disabled) lo.disabled = true;
-
-        var hi = document.createElement("input");
-        hi.type = "range";
-        hi.className = "widget-range-hi";
-        hi.min = lo.min;
-        hi.max = lo.max;
-        hi.step = lo.step;
-        hi.value = vals[1];
-        if (model.state.disabled) hi.disabled = true;
-
-        var readout = document.createElement("span");
-        readout.className = "widget-readout";
-        readout.textContent = parseFloat(vals[0]).toFixed(2) + " - " + parseFloat(vals[1]).toFixed(2);
-
-        lo.addEventListener("input", function() {
-            if (parseFloat(lo.value) > parseFloat(hi.value)) lo.value = hi.value;
-            var pair = [parseFloat(lo.value), parseFloat(hi.value)];
-            readout.textContent = pair[0].toFixed(2) + " - " + pair[1].toFixed(2);
-            model.state.value = pair;
-            sendStateUpdate(model.comm_id, {value: pair});
-            syncOtherViews(model, el);
-        });
-        hi.addEventListener("input", function() {
-            if (parseFloat(hi.value) < parseFloat(lo.value)) hi.value = lo.value;
-            var pair = [parseFloat(lo.value), parseFloat(hi.value)];
-            readout.textContent = pair[0].toFixed(2) + " - " + pair[1].toFixed(2);
-            model.state.value = pair;
-            sendStateUpdate(model.comm_id, {value: pair});
-            syncOtherViews(model, el);
-        });
-
-        rangeContainer.appendChild(lo);
-        rangeContainer.appendChild(hi);
-        el.appendChild(label);
-        el.appendChild(rangeContainer);
-        el.appendChild(readout);
-        return el;
-    }
-    renderFloatRangeSlider.update = function(model, el) {
-        var lo = el.querySelector(".widget-range-lo");
-        var hi = el.querySelector(".widget-range-hi");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        var vals = model.state.value || [0.25, 0.75];
-        if (lo && document.activeElement !== lo) lo.value = vals[0];
-        if (hi && document.activeElement !== hi) hi.value = vals[1];
-        if (readout) readout.textContent = parseFloat(vals[0]).toFixed(2) + " - " + parseFloat(vals[1]).toFixed(2);
-        if (label) label.textContent = model.state.description || "";
-        if (lo) lo.disabled = model.state.disabled || false;
-        if (hi) hi.disabled = model.state.disabled || false;
-    };
-
-    // --- FloatLogSlider ---
-    function renderFloatLogSlider(model) {
-        var el = document.createElement("div");
-        el.className = "widget-floatlogslider";
-
-        var base = model.state.base || 10;
-
-        var label = document.createElement("span");
-        label.className = "widget-label";
-        label.textContent = model.state.description || "";
-
-        // Slider operates in exponent space: min/max are exponents
-        var slider = document.createElement("input");
-        slider.type = "range";
-        slider.min = model.state.min != null ? model.state.min : -2;
-        slider.max = model.state.max != null ? model.state.max : 4;
-        slider.step = model.state.step != null ? model.state.step : 0.1;
-        // Convert actual value to exponent for the slider
-        var currentVal = model.state.value != null ? model.state.value : 1;
-        slider.value = Math.log(currentVal) / Math.log(base);
-        if (model.state.disabled) slider.disabled = true;
-        if (model.state.orientation === "vertical") {
-            el.classList.add("widget-vertical");
+        input.disabled = !!s.disabled;
+        input.placeholder = s.placeholder || "";
+        var list = el._tagList;
+        list.textContent = "";
+        var allowed = s.allowed_tags || [];
+        for (var k = 0; k < allowed.length; k++) {
+            var opt = document.createElement("option");
+            opt.value = kind.number ? tagText(kind, model, allowed[k]) : allowed[k];
+            list.appendChild(opt);
         }
-
-        var readout = document.createElement("span");
-        readout.className = "widget-readout";
-        readout.textContent = currentVal.toPrecision(4);
-
-        slider.addEventListener("input", function() {
-            var exponent = parseFloat(slider.value);
-            var val = Math.pow(base, exponent);
-            readout.textContent = val.toPrecision(4);
-            model.state.value = val;
-            sendStateUpdate(model.comm_id, {value: val});
-            syncOtherViews(model, el);
-        });
-
-        el.appendChild(label);
-        el.appendChild(slider);
-        el.appendChild(readout);
-        return el;
-    }
-    renderFloatLogSlider.update = function(model, el) {
-        var slider = el.querySelector("input[type=range]");
-        var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
-        var base = model.state.base || 10;
-        var val = model.state.value != null ? model.state.value : 1;
-        if (slider && document.activeElement !== slider) {
-            slider.value = Math.log(val) / Math.log(base);
-        }
-        if (readout) readout.textContent = val.toPrecision(4);
-        if (label) label.textContent = model.state.description || "";
-        if (slider) slider.disabled = model.state.disabled || false;
     };
 
     // --- FileUpload ---
@@ -2806,9 +3293,8 @@
 
         var btn = document.createElement("button");
         btn.className = "widget-button";
-        btn.textContent = model.state.description || "Upload";
+        setButtonContent(btn, model.state.icon, model.state.description || "Upload");
         if (model.state.disabled) btn.disabled = true;
-        if (model.state.button_style) btn.dataset.buttonStyle = model.state.button_style;
 
         var fileInput = document.createElement("input");
         fileInput.type = "file";
@@ -2879,7 +3365,7 @@
     renderFileUpload.update = function(model, el) {
         var btn = el.querySelector("button");
         if (btn) {
-            btn.textContent = model.state.description || "Upload";
+            setButtonContent(btn, model.state.icon, model.state.description || "Upload");
             btn.disabled = model.state.disabled || false;
         }
         var status = el.querySelector(".widget-fileupload-status");
@@ -2899,7 +3385,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var container = document.createElement("div");
         container.className = "widget-progress-bar-container";
@@ -2934,7 +3419,6 @@
     renderIntProgress.update = function(model, el) {
         var fill = el.querySelector(".widget-progress-bar-fill");
         var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
         var mn = model.state.min != null ? model.state.min : 0;
         var mx = model.state.max != null ? model.state.max : 100;
         var val = model.state.value != null ? model.state.value : 0;
@@ -2948,7 +3432,6 @@
             if (model.state.bar_style) fill.dataset.barStyle = model.state.bar_style;
         }
         if (readout) readout.textContent = val;
-        if (label) label.textContent = model.state.description || "";
     };
 
     // --- FloatProgress ---
@@ -2958,7 +3441,6 @@
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var container = document.createElement("div");
         container.className = "widget-progress-bar-container";
@@ -2993,7 +3475,6 @@
     renderFloatProgress.update = function(model, el) {
         var fill = el.querySelector(".widget-progress-bar-fill");
         var readout = el.querySelector(".widget-readout");
-        var label = el.querySelector(".widget-label");
         var mn = model.state.min != null ? model.state.min : 0.0;
         var mx = model.state.max != null ? model.state.max : 1.0;
         var val = model.state.value != null ? model.state.value : 0.0;
@@ -3007,42 +3488,39 @@
             if (model.state.bar_style) fill.dataset.barStyle = model.state.bar_style;
         }
         if (readout) readout.textContent = parseFloat(val).toFixed(2);
-        if (label) label.textContent = model.state.description || "";
     };
 
     // --- Valid ---
+    // Check or times icon (JupyterLab's fa-check / fa-times); the readout
+    // (default "Invalid") shows only while the value is invalid.
     function renderValid(model) {
         var el = document.createElement("div");
         el.className = "widget-valid";
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
-        var icon = document.createElement("span");
-        icon.className = "widget-valid-icon";
-        icon.textContent = model.state.value ? "\u2714" : "\u2716";
-        icon.style.color = model.state.value ? "#28a745" : "#dc3545";
+        var icon = document.createElement("i");
+        icon.setAttribute("aria-hidden", "true");
 
         var readout = document.createElement("span");
         readout.className = "widget-valid-readout";
-        readout.textContent = model.state.readout || "";
 
         el.appendChild(label);
         el.appendChild(icon);
         el.appendChild(readout);
+        renderValid.update(model, el);
         return el;
     }
     renderValid.update = function(model, el) {
-        var icon = el.querySelector(".widget-valid-icon");
-        if (icon) {
-            icon.textContent = model.state.value ? "\u2714" : "\u2716";
-            icon.style.color = model.state.value ? "#28a745" : "#dc3545";
-        }
-        var readout = el.querySelector(".widget-valid-readout");
-        if (readout) readout.textContent = model.state.readout || "";
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
+        var valid = !!model.state.value;
+        var icon = el.querySelector(":scope > i");
+        ensureIconCss();
+        icon.className = "widget-valid-icon fa fa-fw " + (valid ? "fa-check" : "fa-times");
+        icon.dataset.valid = valid ? "true" : "false";
+        var readout = el.querySelector(":scope > .widget-valid-readout");
+        readout.textContent = model.state.readout || "";
+        readout.style.display = valid ? "none" : "";
     };
 
     // --- Image (requires buffer reconstitution from Phase 0) ---
@@ -3150,338 +3628,221 @@
         }
     };
 
-    // --- Play (animation controller) ---
+    // --- Play ---
+    // ipywidgets 8 traits: playing / repeat / show_repeat. One timer per MODEL
+    // (so two views do not double the speed), stepping like JupyterLab's
+    // PlayModel: +step every interval ms; at max it wraps when repeat is on,
+    // else pauses; play at max restarts from min. The timer follows changes of
+    // `playing`, so kernel-side play.playing = True starts it too.
+    function playSet(model, changes) {
+        Object.assign(model.state, changes);
+        sendStateUpdate(model.comm_id, changes);
+        var views = pruneViews(model);
+        for (var i = 0; i < views.length; i++) updateWidgetView(model, views[i]);
+    }
+
+    function playTick(model) {
+        model._playTimer = null;
+        var s = model.state;
+        if (!s.playing) return;
+        var next = s.value + (s.step || 1);
+        if (next <= s.max) {
+            playSet(model, { value: next });
+        } else if (s.repeat) {
+            playSet(model, { value: s.min });
+        } else {
+            playSet(model, { playing: false });
+            return;
+        }
+        model._playTimer = setTimeout(function() { playTick(model); }, s.interval || 100);
+    }
+
+    function syncPlayTimer(model) {
+        var playing = !!model.state.playing;
+        if (playing === !!model._playWasPlaying) return;
+        model._playWasPlaying = playing;
+        clearTimeout(model._playTimer);
+        model._playTimer = null;
+        if (!playing) return;
+        if (model.state.value >= model.state.max) {
+            playSet(model, { value: model.state.min });
+            model._playTimer = setTimeout(function() { playTick(model); }, model.state.interval || 100);
+        } else {
+            playTick(model);
+        }
+    }
+
     function renderPlay(model) {
         var el = document.createElement("div");
         el.className = "widget-play";
 
         var label = document.createElement("span");
         label.className = "widget-label";
-        label.textContent = model.state.description || "";
 
         var controls = document.createElement("div");
         controls.className = "widget-play-controls";
-
-        var playBtn = document.createElement("button");
-        playBtn.className = "widget-play-btn";
-        playBtn.textContent = "\u25B6";
-        playBtn.title = "Play";
-        if (model.state.disabled) playBtn.disabled = true;
-
-        var pauseBtn = document.createElement("button");
-        pauseBtn.className = "widget-play-btn";
-        pauseBtn.textContent = "\u23F8";
-        pauseBtn.title = "Pause";
-        if (model.state.disabled) pauseBtn.disabled = true;
-
-        var stopBtn = document.createElement("button");
-        stopBtn.className = "widget-play-btn";
-        stopBtn.textContent = "\u23F9";
-        stopBtn.title = "Stop";
-        if (model.state.disabled) stopBtn.disabled = true;
+        function button(title, onClick) {
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "widget-play-btn";
+            btn.title = title;
+            btn.addEventListener("click", onClick);
+            controls.appendChild(btn);
+            return btn;
+        }
+        var playPause = button("Play", function() { playSet(model, { playing: !model.state.playing }); });
+        var stop = button("Stop", function() { playSet(model, { playing: false, value: model.state.min }); });
+        var repeat = button("Repeat", function() { playSet(model, { repeat: !model.state.repeat }); });
+        setButtonContent(stop, "stop", "");
+        setButtonContent(repeat, "retweet", "");
 
         var valueDisplay = document.createElement("span");
         valueDisplay.className = "widget-play-value";
-        valueDisplay.textContent = model.state.value != null ? model.state.value : 0;
 
-        function startPlaying() {
-            if (el._playInterval) return;
-            var interval = model.state.interval || 100;
-            var step = model.state.step || 1;
-            var mn = model.state.min != null ? model.state.min : 0;
-            var mx = model.state.max != null ? model.state.max : 100;
-            el._playInterval = setInterval(function() {
-                var val = (model.state.value != null ? model.state.value : mn) + step;
-                if (val > mx) {
-                    if (model.state._repeat) {
-                        val = mn;
-                    } else {
-                        clearInterval(el._playInterval);
-                        el._playInterval = null;
-                        model.state._playing = false;
-                        sendStateUpdate(model.comm_id, {_playing: false});
-                        syncOtherViews(model, el);
-                        return;
-                    }
-                }
-                model.state.value = val;
-                valueDisplay.textContent = val;
-                sendStateUpdate(model.comm_id, {value: val});
-                syncOtherViews(model, el);
-            }, interval);
-        }
-
-        function stopPlaying() {
-            if (el._playInterval) {
-                clearInterval(el._playInterval);
-                el._playInterval = null;
-            }
-        }
-
-        playBtn.addEventListener("click", function() {
-            model.state._playing = true;
-            sendStateUpdate(model.comm_id, {_playing: true});
-            startPlaying();
-        });
-
-        pauseBtn.addEventListener("click", function() {
-            model.state._playing = false;
-            sendStateUpdate(model.comm_id, {_playing: false});
-            stopPlaying();
-        });
-
-        stopBtn.addEventListener("click", function() {
-            stopPlaying();
-            var mn = model.state.min != null ? model.state.min : 0;
-            model.state._playing = false;
-            model.state.value = mn;
-            valueDisplay.textContent = mn;
-            sendStateUpdate(model.comm_id, {_playing: false, value: mn});
-            syncOtherViews(model, el);
-        });
-
-        // Start playing if kernel says so
-        if (model.state._playing) startPlaying();
-
-        controls.appendChild(playBtn);
-        controls.appendChild(pauseBtn);
-        controls.appendChild(stopBtn);
         el.appendChild(label);
         el.appendChild(controls);
         el.appendChild(valueDisplay);
+        el._play = { playPause: playPause, stop: stop, repeat: repeat, value: valueDisplay };
+        renderPlay.update(model, el);
         return el;
     }
     renderPlay.update = function(model, el) {
-        var valueDisplay = el.querySelector(".widget-play-value");
-        if (valueDisplay) valueDisplay.textContent = model.state.value != null ? model.state.value : 0;
-        var label = el.querySelector(".widget-label");
-        if (label) label.textContent = model.state.description || "";
-        // Sync play/pause state from kernel
-        if (model.state._playing && !el._playInterval) {
-            // Kernel started play - need a reference to startPlaying logic
-            var interval = model.state.interval || 100;
-            var step = model.state.step || 1;
-            var mn = model.state.min != null ? model.state.min : 0;
-            var mx = model.state.max != null ? model.state.max : 100;
-            el._playInterval = setInterval(function() {
-                var val = (model.state.value != null ? model.state.value : mn) + step;
-                if (val > mx) {
-                    if (model.state._repeat) { val = mn; } else {
-                        clearInterval(el._playInterval);
-                        el._playInterval = null;
-                        model.state._playing = false;
-                        sendStateUpdate(model.comm_id, {_playing: false});
-                        syncOtherViews(model, el);
-                        return;
-                    }
-                }
-                model.state.value = val;
-                if (valueDisplay) valueDisplay.textContent = val;
-                sendStateUpdate(model.comm_id, {value: val});
-                syncOtherViews(model, el);
-            }, interval);
-        } else if (!model.state._playing && el._playInterval) {
-            clearInterval(el._playInterval);
-            el._playInterval = null;
-        }
-        var btns = el.querySelectorAll(".widget-play-btn");
-        for (var i = 0; i < btns.length; i++) {
-            btns[i].disabled = model.state.disabled || false;
-        }
+        var s = model.state, p = el._play;
+        setButtonContent(p.playPause, s.playing ? "pause" : "play", "");
+        p.playPause.title = s.playing ? "Pause" : "Play";
+        p.repeat.style.display = s.show_repeat === false ? "none" : "";
+        p.repeat.setAttribute("aria-pressed", s.repeat ? "true" : "false");
+        p.playPause.disabled = p.stop.disabled = p.repeat.disabled = !!s.disabled;
+        p.value.textContent = s.value != null ? s.value : "";
+        syncPlayTimer(model);
     };
 
-    // --- Tab ---
+    // --- Tab / Accordion / Stack ---
+    // Panels are rebuilt only when the children list changes (children set
+    // after display); titles and selected_index follow every update.
+    // selected_index None selects nothing (no tab, all sections closed, empty
+    // stack), as in JupyterLab. Lookups stay on direct children so nested
+    // containers keep their own state.
+    function childKeyChanged(model, el) {
+        var key = (model.state.children || []).join(",");
+        if (el._childKey === key) return false;
+        el._childKey = key;
+        return true;
+    }
+
+    function childModelId(ref) { return ref.replace("IPY_MODEL_", ""); }
+
+    function selectContainerIndex(model, el, index) {
+        model.state.selected_index = index;
+        sendStateUpdate(model.comm_id, { selected_index: index });
+        syncOtherViews(model, el);
+        RENDERERS[model.model_name].update(model, el);
+    }
+
     function renderTab(model) {
         var el = document.createElement("div");
         el.className = "widget-tab";
-
-        var tabBar = document.createElement("div");
-        tabBar.className = "widget-tab-bar";
-
-        var contentArea = document.createElement("div");
-        contentArea.className = "widget-tab-content";
-
-        var children = model.state.children || [];
-        var titles = model.state.titles || [];
-        var selectedIndex = model.state.selected_index != null ? model.state.selected_index : 0;
-
-        for (var i = 0; i < children.length; i++) {
-            var btn = document.createElement("button");
-            btn.className = "widget-tab-btn" + (i === selectedIndex ? " active" : "");
-            btn.textContent = titles[i] || ("Tab " + i);
-            (function(idx) {
-                btn.addEventListener("click", function() {
-                    model.state.selected_index = idx;
-                    // Update tab bar active state
-                    var btns = tabBar.querySelectorAll(".widget-tab-btn");
-                    for (var j = 0; j < btns.length; j++) {
-                        btns[j].classList.toggle("active", j === idx);
-                    }
-                    // Show/hide panels
-                    var panels = contentArea.children;
-                    for (var j = 0; j < panels.length; j++) {
-                        panels[j].classList.toggle("widget-tab-visible", j === idx);
-                    }
-                    sendStateUpdate(model.comm_id, {selected_index: idx});
-                    syncOtherViews(model, el);
-                });
-            })(i);
-            tabBar.appendChild(btn);
-
-            var panel = document.createElement("div");
-            panel.className = "widget-tab-panel" + (i === selectedIndex ? " widget-tab-visible" : "");
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, panel);
-            contentArea.appendChild(panel);
-        }
-
-        el.appendChild(tabBar);
-        el.appendChild(contentArea);
+        var bar = document.createElement("div");
+        bar.className = "widget-tab-bar";
+        var content = document.createElement("div");
+        content.className = "widget-tab-content";
+        el.appendChild(bar);
+        el.appendChild(content);
+        bar.addEventListener("click", function(e) {
+            var btn = e.target.closest(".widget-tab-btn");
+            if (btn && model.state.selected_index !== +btn.dataset.index) {
+                selectContainerIndex(model, el, +btn.dataset.index);
+            }
+        });
+        renderTab.update(model, el);
         return el;
     }
     renderTab.update = function(model, el) {
-        var selectedIndex = model.state.selected_index != null ? model.state.selected_index : 0;
-        var btns = el.querySelectorAll(".widget-tab-btn");
-        for (var i = 0; i < btns.length; i++) {
-            btns[i].classList.toggle("active", i === selectedIndex);
-            var titles = model.state.titles || [];
-            btns[i].textContent = titles[i] || ("Tab " + i);
+        var bar = el.querySelector(":scope > .widget-tab-bar");
+        var content = el.querySelector(":scope > .widget-tab-content");
+        if (childKeyChanged(model, el)) {
+            bar.innerHTML = "";
+            content.innerHTML = "";
+            var children = model.state.children || [];
+            for (var i = 0; i < children.length; i++) {
+                var btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "widget-tab-btn";
+                btn.dataset.index = i;
+                bar.appendChild(btn);
+                var panel = document.createElement("div");
+                panel.className = "widget-tab-panel";
+                content.appendChild(panel);
+                renderWidgetView(childModelId(children[i]), panel);
+            }
         }
-        var panels = el.querySelectorAll(".widget-tab-panel");
-        for (var i = 0; i < panels.length; i++) {
-            panels[i].classList.toggle("widget-tab-visible", i === selectedIndex);
+        var titles = model.state.titles || [], sel = model.state.selected_index;
+        for (var j = 0; j < bar.children.length; j++) {
+            bar.children[j].textContent = titles[j] || ("Tab " + j);
+            bar.children[j].classList.toggle("active", j === sel);
+            content.children[j].classList.toggle("widget-tab-visible", j === sel);
         }
     };
 
-    // --- Accordion ---
     function renderAccordion(model) {
         var el = document.createElement("div");
         el.className = "widget-accordion";
-
-        var children = model.state.children || [];
-        var titles = model.state.titles || [];
-        var selectedIndex = model.state.selected_index;
-
-        for (var i = 0; i < children.length; i++) {
-            var panel = document.createElement("div");
-            panel.className = "widget-accordion-panel";
-
-            var header = document.createElement("button");
-            header.className = "widget-accordion-header";
-            header.textContent = titles[i] || ("Section " + i);
-
-            var body = document.createElement("div");
-            body.className = "widget-accordion-body" + (i === selectedIndex ? " open" : "");
-
-            (function(idx, hdr) {
-                hdr.addEventListener("click", function() {
-                    // Toggle: close if same, open if different
-                    var newIdx = (model.state.selected_index === idx) ? null : idx;
-                    model.state.selected_index = newIdx;
-                    var bodies = el.querySelectorAll(".widget-accordion-body");
-                    for (var j = 0; j < bodies.length; j++) {
-                        bodies[j].classList.toggle("open", j === newIdx);
-                    }
-                    sendStateUpdate(model.comm_id, {selected_index: newIdx});
-                    syncOtherViews(model, el);
-                });
-            })(i, header);
-
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, body);
-
-            panel.appendChild(header);
-            panel.appendChild(body);
-            el.appendChild(panel);
-        }
-
+        el.addEventListener("click", function(e) {
+            var header = e.target.closest(".widget-accordion-header");
+            // A nested accordion's header bubbles here too; it is not ours.
+            if (!header || header.parentNode.parentNode !== el) return;
+            var i = +header.dataset.index;
+            selectContainerIndex(model, el, model.state.selected_index === i ? null : i);
+        });
+        renderAccordion.update(model, el);
         return el;
     }
     renderAccordion.update = function(model, el) {
-        var selectedIndex = model.state.selected_index;
-        var headers = el.querySelectorAll(".widget-accordion-header");
-        var bodies = el.querySelectorAll(".widget-accordion-body");
-        var titles = model.state.titles || [];
-        for (var i = 0; i < headers.length; i++) {
-            headers[i].textContent = titles[i] || ("Section " + i);
+        if (childKeyChanged(model, el)) {
+            el.innerHTML = "";
+            var children = model.state.children || [];
+            for (var i = 0; i < children.length; i++) {
+                var panel = document.createElement("div");
+                panel.className = "widget-accordion-panel";
+                var header = document.createElement("button");
+                header.type = "button";
+                header.className = "widget-accordion-header";
+                header.dataset.index = i;
+                var body = document.createElement("div");
+                body.className = "widget-accordion-body";
+                panel.appendChild(header);
+                panel.appendChild(body);
+                el.appendChild(panel);
+                renderWidgetView(childModelId(children[i]), body);
+            }
         }
-        for (var i = 0; i < bodies.length; i++) {
-            bodies[i].classList.toggle("open", i === selectedIndex);
+        var titles = model.state.titles || [], sel = model.state.selected_index;
+        for (var j = 0; j < el.children.length; j++) {
+            el.children[j].children[0].textContent = titles[j] || ("Section " + j);
+            el.children[j].children[1].classList.toggle("open", j === sel);
         }
     };
 
-    // --- Stack ---
     function renderStack(model) {
         var el = document.createElement("div");
         el.className = "widget-stack";
-
-        var children = model.state.children || [];
-        var selectedIndex = model.state.selected_index != null ? model.state.selected_index : 0;
-
-        for (var i = 0; i < children.length; i++) {
-            var panel = document.createElement("div");
-            panel.className = "widget-stack-panel" + (i === selectedIndex ? " widget-stack-visible" : "");
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, panel);
-            el.appendChild(panel);
-        }
-
+        renderStack.update(model, el);
         return el;
     }
     renderStack.update = function(model, el) {
-        var selectedIndex = model.state.selected_index != null ? model.state.selected_index : 0;
-        var panels = el.querySelectorAll(".widget-stack-panel");
-        for (var i = 0; i < panels.length; i++) {
-            panels[i].classList.toggle("widget-stack-visible", i === selectedIndex);
+        if (childKeyChanged(model, el)) {
+            el.innerHTML = "";
+            var children = model.state.children || [];
+            for (var i = 0; i < children.length; i++) {
+                var panel = document.createElement("div");
+                panel.className = "widget-stack-panel";
+                el.appendChild(panel);
+                renderWidgetView(childModelId(children[i]), panel);
+            }
         }
-    };
-
-    // --- GridBox ---
-    function applyLayoutStyles(el, layoutRef) {
-        // Look up the LayoutModel by stripping IPY_MODEL_ prefix
-        if (!layoutRef) return;
-        var layoutId = layoutRef.replace("IPY_MODEL_", "");
-        var layoutModel = widgetModels[layoutId];
-        if (!layoutModel) return;
-        var s = layoutModel.state;
-        // Map ipywidgets layout properties (underscored) to CSS (hyphenated)
-        var mappings = {
-            grid_template_columns: "gridTemplateColumns",
-            grid_template_rows: "gridTemplateRows",
-            grid_gap: "gap",
-            grid_template_areas: "gridTemplateAreas",
-            width: "width",
-            height: "height",
-            overflow: "overflow",
-            border: "border",
-            margin: "margin",
-            padding: "padding"
-        };
-        for (var key in mappings) {
-            if (s[key]) el.style[mappings[key]] = s[key];
-        }
-    }
-
-    function renderGridBox(model) {
-        var el = document.createElement("div");
-        el.className = "widget-gridbox";
-
-        applyLayoutStyles(el, model.state.layout);
-
-        var children = model.state.children || [];
-        for (var i = 0; i < children.length; i++) {
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, el);
-        }
-        return el;
-    }
-    renderGridBox.update = function(model, el) {
-        applyLayoutStyles(el, model.state.layout);
-        el.innerHTML = "";
-        var children = model.state.children || [];
-        for (var i = 0; i < children.length; i++) {
-            var childId = children[i].replace("IPY_MODEL_", "");
-            renderWidgetView(childId, el);
+        var sel = model.state.selected_index;
+        for (var j = 0; j < el.children.length; j++) {
+            el.children[j].classList.toggle("widget-stack-visible", j === sel);
         }
     };
 

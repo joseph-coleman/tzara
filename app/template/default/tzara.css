@@ -93,6 +93,17 @@
     --color-warning:    light-dark(oklch(from var(--base-color) 0.55 0.14 calc(h - 20)),  oklch(from var(--base-color) 0.75 0.14 calc(h - 20)));
     --color-warning-bg: light-dark(oklch(from var(--base-color) 0.93 0.08 calc(h - 20)),  oklch(from var(--base-color) 0.30 0.06 calc(h - 20)));
 
+    /* ANSI palette for Jupyter stream output (0-7 normal, 8-15 bright). Black and
+       white are omitted: they fall back to the page text color so they stay legible
+       in both schemes. Reuses the semantic tokens so it follows the theme seed. */
+    --ansi-red:     var(--color-danger);
+    --ansi-green:   var(--color-success);
+    --ansi-yellow:  var(--color-warning);
+    --ansi-blue:    var(--color-info);
+    --ansi-magenta: light-dark(oklch(from var(--base-color) 0.50 0.14 calc(h + 300)), oklch(from var(--base-color) 0.72 0.14 calc(h + 300)));
+    --ansi-cyan:    light-dark(oklch(from var(--base-color) 0.52 0.10 calc(h + 200)), oklch(from var(--base-color) 0.74 0.10 calc(h + 200)));
+    --ansi-gray:    color-mix(in oklab, currentColor 55%, transparent);
+
     /* Typography scale */
     --text-xxs: 0.65em;
     --text-xs: 0.75em;
@@ -1303,6 +1314,41 @@ details.callout[open]  .callout-title-text::after {
         display: none;
     }
 
+    /* Stream text (print, !shell, pip). Lines are block spans so carriage-return
+       rewrites replace one line in place. */
+    & .jupyter-stream {
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+    & .jupyter-stream-error {
+        background: var(--color-danger-bg);
+    }
+    & .jupyter-stream-stderr {
+        background: var(--color-danger-bg);
+    }
+    & .jupyter-line {
+        display: block;
+    }
+    & .jupyter-line:empty:not(:last-child)::before {
+        content: "\200b";
+    }
+    & .ansi-bold { font-weight: bold; }
+    & .ansi-dim { opacity: 0.7; }
+    & .ansi-italic { font-style: italic; }
+    & .ansi-underline { text-decoration: underline; }
+    & .ansi-fg-1, & .ansi-fg-9 { color: var(--ansi-red); }
+    & .ansi-fg-2, & .ansi-fg-10 { color: var(--ansi-green); }
+    & .ansi-fg-3, & .ansi-fg-11 { color: var(--ansi-yellow); }
+    & .ansi-fg-4, & .ansi-fg-12 { color: var(--ansi-blue); }
+    & .ansi-fg-5, & .ansi-fg-13 { color: var(--ansi-magenta); }
+    & .ansi-fg-6, & .ansi-fg-14 { color: var(--ansi-cyan); }
+    & .ansi-fg-8 { color: var(--ansi-gray); }
+    & .ansi-bg-1, & .ansi-bg-9 { background: var(--color-danger-bg); }
+    & .ansi-bg-2, & .ansi-bg-10 { background: var(--color-success-bg); }
+    & .ansi-bg-3, & .ansi-bg-11 { background: var(--color-warning-bg); }
+    & .ansi-bg-4, & .ansi-bg-12 { background: var(--color-info-bg); }
+
     /* Banner prepended into a .jupyter-output when the upstream Jupyter
        kernel has died (idle-culled, crashed). Anchored to the orphaned
        widget/output content directly below it so the user understands
@@ -1363,7 +1409,8 @@ details.callout[open]  .callout-title-text::after {
     & .tzara-widget {
         margin: 4px 0;
     }
-    & .widget-label {
+    & .widget-label,
+    & .widget-indent {
         display: inline-block;
         min-width: 100px;
         margin-right: 8px;
@@ -1393,16 +1440,33 @@ details.callout[open]  .callout-title-text::after {
     & .widget-colorpicker,
     & .widget-datepicker,
     & .widget-timepicker,
+    & .widget-datetimepicker,
     & .widget-selectionslider {
         display: flex;
         align-items: center;
         padding: 2px 0;
     }
-    & .widget-intslider input[type=range],
-    & .widget-floatslider input[type=range],
-    & .widget-selectionslider input[type=range] {
+    & .widget-slider {
+        display: flex;
+        align-items: center;
+        padding: 2px 0;
+    }
+    & .widget-slider > input[type=range] {
         flex: 1;
         min-width: 100px;
+    }
+    /* Editable readout (contenteditable; Enter commits, Escape reverts) */
+    & .widget-slider .widget-readout[contenteditable="true"] {
+        cursor: text;
+        border-radius: var(--radius-sm);
+        padding: 0 var(--space-xxs);
+    }
+    & .widget-slider .widget-readout[contenteditable="true"]:hover,
+    & .widget-slider .widget-readout[contenteditable="true"]:focus {
+        background: var(--lightest);
+    }
+    & .widget-slider .widget-readout[contenteditable="true"]:focus {
+        outline: 1px solid var(--darker);
     }
 
 
@@ -1413,23 +1477,20 @@ details.callout[open]  .callout-title-text::after {
         gap: 8px;
     }
 
-    & .widget-intslider.widget-vertical input[type=range],
-    & .widget-floatslider.widget-vertical input[type=range],
-    & .widget-selectionslider.widget-vertical input[type=range] {
-        writing-mode:vertical-lr;          /* IE/Edge */
-        -webkit-appearance: slider-vertical; /* Chrome/Safari */
+    /* Vertical: min at the bottom (writing-mode + rtl is the standard form) */
+    & .widget-slider.widget-vertical > input[type=range] {
+        writing-mode: vertical-lr;
+        direction: rtl;
+        flex: none;
+        min-width: 0;
         width: 8px;                   /* thickness */
         height: 150px;                /* length */
         padding: 0;
     }
 
 
-    & .widget-intslider.widget-vertical .widget-label,
-    & .widget-floatslider.widget-vertical .widget-label,
-    & .widget-selectionslider.widget-vertical .widget-label,
-    & .widget-intslider.widget-vertical .widget-readout,
-    & .widget-floatslider.widget-vertical .widget-readout,
-    & .widget-selectionslider.widget-vertical .widget-readout {
+    & .widget-slider.widget-vertical .widget-label,
+    & .widget-slider.widget-vertical .widget-readout {
         text-align: center;
         margin:0;
     }
@@ -1470,13 +1531,71 @@ details.callout[open]  .callout-title-text::after {
         background: var(--lighter);
     }
     & .widget-toggle[aria-pressed="true"] {
-        background: var(--complement, #4a9eff);
-        color: white;
+        background: var(--complement);
+        color: var(--bg-color);
+    }
+    /* Widget icons (Font Awesome via /fontawesome/, loaded on first use) */
+    & .widget-button .fa,
+    & .widget-toggle .fa {
+        margin-right: var(--space-xs);
+    }
+    & .widget-button .fa.widget-icon-only,
+    & .widget-toggle .fa.widget-icon-only {
+        margin-right: 0;
+    }
+    /* button_style / box_style / bar_style / tag_style tones */
+    & [data-button-style="primary"], & [data-tag-style="primary"] {
+        --widget-tone: var(--complement);
+        --widget-tone-bg: color-mix(in oklab, var(--complement) 20%, var(--bg-color));
+    }
+    & [data-button-style="success"], & [data-box-style="success"], & [data-bar-style="success"], & [data-tag-style="success"] {
+        --widget-tone: var(--color-success);
+        --widget-tone-bg: var(--color-success-bg);
+    }
+    & [data-button-style="info"], & [data-box-style="info"], & [data-bar-style="info"], & [data-tag-style="info"] {
+        --widget-tone: var(--color-info);
+        --widget-tone-bg: var(--color-info-bg);
+    }
+    & [data-button-style="warning"], & [data-box-style="warning"], & [data-bar-style="warning"], & [data-tag-style="warning"] {
+        --widget-tone: var(--color-warning);
+        --widget-tone-bg: var(--color-warning-bg);
+    }
+    & [data-button-style="danger"], & [data-box-style="danger"], & [data-bar-style="danger"], & [data-tag-style="danger"] {
+        --widget-tone: var(--color-danger);
+        --widget-tone-bg: var(--color-danger-bg);
+    }
+    & .widget-button[data-button-style],
+    & .widget-toggle[data-button-style] {
+        background: var(--widget-tone);
+        border-color: var(--widget-tone);
+        color: var(--bg-color);
+    }
+    & .widget-button[data-button-style]:hover,
+    & .widget-toggle[data-button-style]:hover {
+        filter: brightness(1.1);
+    }
+    & .widget-toggle[data-button-style][aria-pressed="true"] {
+        filter: brightness(0.8);
+        box-shadow: inset 0 0 0 var(--space-xxs) color-mix(in oklab, var(--fg-color) 35%, transparent);
+    }
+    & .tzara-widget[data-box-style] {
+        border: 1px solid var(--widget-tone);
+        background: var(--widget-tone-bg);
+        border-radius: var(--radius-sm);
+        padding: var(--space-xs);
+    }
+    /* SliderStyle.handle_color */
+    & .tzara-widget input[type=range] {
+        accent-color: var(--widget-handle-color, auto);
     }
     & .widget-output {
         border-left: 3px solid var(--lightest);
         padding-left: 8px;
         margin: 4px 0;
+    }
+    & .widget-box {
+        display: flex;
+        gap: var(--space-xs);
     }
     & .widget-vbox {
         display: flex;
@@ -1494,7 +1613,13 @@ details.callout[open]  .callout-title-text::after {
         padding: 2px 0;
     }
     & .widget-html {
+        display: flex;
+        align-items: baseline;
         padding: 2px 0;
+    }
+    & .widget-html-content {
+        flex: 1;
+        min-width: 0;
     }
     /* RadioButtons */
     & .widget-radiobuttons {
@@ -1537,7 +1662,8 @@ details.callout[open]  .callout-title-text::after {
         font-size:  var(--text-smd);
     }
     /* SelectionSlider readout (wider for label text) */
-    & .widget-selectionslider .widget-readout {
+    & .widget-selectionslider .widget-readout,
+    & .widget-selectionrangeslider .widget-readout {
         min-width: 80px;
     }
     /* Range sliders (IntRangeSlider, FloatRangeSlider) */
@@ -1569,7 +1695,7 @@ details.callout[open]  .callout-title-text::after {
         height: 18px;
         width: 18px;
         border-radius: 50%;
-        background: var(--complement, #4a9eff);
+        background: var(--widget-handle-color, var(--complement));
         border: 1px solid var(--darker);
         cursor: pointer;
     }
@@ -1578,21 +1704,37 @@ details.callout[open]  .callout-title-text::after {
         height: 16px;
         width: 16px;
         border-radius: 50%;
-        background: var(--complement, #4a9eff);
+        background: var(--widget-handle-color, var(--complement));
         border: 1px solid var(--darker);
         cursor: pointer;
+    }
+    /* Vertical range: the container turns, both stacked inputs go vertical
+       (min at the bottom) and the logical track size follows. */
+    & .widget-slider.widget-vertical > .widget-range-container {
+        flex: none;
+        width: 28px;
+        height: 150px;
+        min-width: 0;
+    }
+    & .widget-slider.widget-vertical > .widget-range-container input[type=range] {
+        writing-mode: vertical-lr;
+        direction: rtl;
+        width: 100%;
+        height: 100%;
+        top: 0;
+        transform: none;
     }
     /* Bottom slider (lo) shows the track */
     & .widget-range-container .widget-range-lo {
         z-index: 1;
     }
     & .widget-range-container .widget-range-lo::-webkit-slider-runnable-track {
-        height: 4px;
+        block-size: 4px;
         background: var(--darker);
         border-radius: 2px;
     }
     & .widget-range-container .widget-range-lo::-moz-range-track {
-        height: 4px;
+        block-size: 4px;
         background: var(--darker);
         border-radius: 2px;
     }
@@ -1601,22 +1743,83 @@ details.callout[open]  .callout-title-text::after {
         z-index: 2;
     }
     & .widget-range-container .widget-range-hi::-webkit-slider-runnable-track {
-        height: 4px;
+        block-size: 4px;
         background: transparent;
     }
     & .widget-range-container .widget-range-hi::-moz-range-track {
-        height: 4px;
+        block-size: 4px;
         background: transparent;
     }
-    /* FloatLogSlider */
-    & .widget-floatlogslider {
+    /* Tag inputs (TagsInput, ColorsInput, IntsInput, FloatsInput) */
+    & .widget-tagsinput {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         padding: 2px 0;
     }
-    & .widget-floatlogslider input[type=range] {
+    & .widget-tags {
         flex: 1;
-        min-width: 100px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-xs);
+        padding: var(--space-xxs) var(--space-xs);
+        border: 1px solid var(--darker);
+        border-radius: var(--radius-sm);
+        background: var(--bg-color);
+        cursor: text;
+    }
+    & .widget-tags:focus-within {
+        outline: 1px solid var(--darker);
+    }
+    & .widget-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-xxs);
+        padding: 0 var(--space-xs);
+        border: 1px solid var(--darker);
+        border-radius: var(--radius-lg);
+        background: var(--lighter);
+        font-size: var(--text-smd);
+        cursor: grab;
+    }
+    & .widget-tag[data-tag-style] {
+        border-color: var(--widget-tone);
+        background: var(--widget-tone-bg);
+    }
+    & .widget-tag-swatch {
+        width: 0.9em;
+        height: 0.9em;
+        border: 1px solid var(--darker);
+        border-radius: var(--radius-pill);
+    }
+    & .widget-tag-close {
+        padding: 0;
+        border: none;
+        background: none;
+        color: inherit;
+        font-size: var(--text-md);
+        line-height: 1;
+        cursor: pointer;
+    }
+    & .widget-tag .widget-tag-close {
+        border:1px dotted var(--darker);
+     }
+    & .widget-tag[data-tag-style] .widget-tag-close {
+        border:1px dotted var(--widget-tone);
+     }
+    & .widget-tag-input {
+        flex: 1;
+        min-width: 6em;
+        border: none;
+        outline: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+    }
+    & .widget-tag-input.widget-tag-input-invalid,
+    & .widget-combobox input.widget-input-invalid {
+        color: var(--color-danger);
+        text-decoration: underline wavy var(--color-danger);
     }
     /* FileUpload */
     & .widget-fileupload {
@@ -1649,13 +1852,12 @@ details.callout[open]  .callout-title-text::after {
     }
     & .widget-progress-bar-fill {
         height: 100%;
-        background: var(--complement, #4a9eff);
+        background: var(--complement);
         transition: width 0.2s, height 0.2s;
     }
-    & .widget-progress-bar-fill[data-bar-style="success"] { background: #28a745; }
-    & .widget-progress-bar-fill[data-bar-style="info"]    { background: #17a2b8; }
-    & .widget-progress-bar-fill[data-bar-style="warning"] { background: #ffc107; }
-    & .widget-progress-bar-fill[data-bar-style="danger"]  { background: #dc3545; }
+    & .widget-progress-bar-fill[data-bar-style] {
+        background: var(--widget-tone);
+    }
     /* Vertical progress */
     & .widget-progress-vertical {
         display: inline-flex;
@@ -1681,6 +1883,12 @@ details.callout[open]  .callout-title-text::after {
     & .widget-valid-icon {
         font-size: var(--text-lg);
         margin-left: 4px;
+    }
+    & .widget-valid-icon[data-valid="true"] {
+        color: var(--color-success);
+    }
+    & .widget-valid-icon[data-valid="false"] {
+        color: var(--color-danger);
     }
     & .widget-valid-readout {
         margin-left: 8px;
@@ -1715,6 +1923,10 @@ details.callout[open]  .callout-title-text::after {
     }
     & .widget-play-btn:hover {
         background: var(--lightest);
+    }
+    & .widget-play-btn[aria-pressed="true"] {
+        background: var(--complement);
+        color: var(--bg-color);
     }
     & .widget-play-value {
         min-width: 40px;
@@ -1845,8 +2057,8 @@ details.callout[open]  .callout-title-text::after {
         background: var(--lightest);
     }
     & .mpl-toolbar-btn.active {
-        background: var(--complement, #4a9eff);
-        color: white;
+        background: var(--complement);
+        color: var(--bg-color);
     }
     & .mpl-toolbar-separator {
         border-top: 1px solid var(--darker);
@@ -2966,6 +3178,45 @@ pre.chat-code-proposal {
     background: var(--lighter);
 }
 
+/* A group row: the name ellipsises, the chevron never does. */
+.slash-menu--detailed .slash-menu-group {
+    display: flex;
+    align-items: baseline;
+}
+
+.slash-menu-group-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.slash-menu-chevron {
+    flex: none;
+    padding-left: var(--space-sm);
+    opacity: 0.65;
+}
+
+/* "Convert ›" before a command listed outside its group (filtering, or a
+   group with a single member). */
+.slash-menu-crumb-prefix {
+    opacity: 0.65;
+}
+
+/* Pinned "‹ Convert" header inside an open group; clicking it goes back. */
+.slash-menu-crumb {
+    padding: var(--space-xs) var(--space-md);
+    font-size: var(--text-sm);
+    border-bottom: 1px solid var(--lighter);
+    margin-bottom: var(--space-xxs);
+    cursor: pointer;
+    user-select: none;
+}
+
+.slash-menu-crumb:hover {
+    background: var(--lighter);
+}
+
 .slash-menu-item.disabled {
     opacity: 0.4;
     cursor: not-allowed;
@@ -3110,6 +3361,16 @@ dialog.palette::backdrop {
 
 @keyframes cm-ai-spin {
     to { transform: rotate(360deg); }
+}
+
+/* Marker after a pasted image's embed while the OCR model describes it
+   (edit_paste.js). Rides on .cm-ai-working / .cm-ai-error; this only sets it
+   off from the embed text and makes the dismissable failure look clickable. */
+.cm-paste-status {
+    margin-left: var(--space-md);
+}
+.cm-paste-status.cm-ai-error {
+    cursor: pointer;
 }
 
 /* Error state - a failed run surfaces here (auto-dismisses) instead of the

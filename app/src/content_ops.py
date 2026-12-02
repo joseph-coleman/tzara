@@ -29,12 +29,15 @@ import asyncio
 import errno
 import logging
 import os
+import posixpath
 import re
 import time
 from contextvars import ContextVar
+from urllib.parse import quote, unquote
 
 from config import (DEFAULT_VAULT, USE_GIT_VERSIONING,
                     vault_abs_root, vault_root)
+from src import md_syntax
 from src.chunker import _key_segments, resolve_linkpath, shortest_linkpath, wikilink_key
 from src.rag_indexer import _get_pg_connection
 
@@ -202,6 +205,367 @@ def _rewrite_text(text, pre_by_stem, post_by_stem, pre_dir, post_dir, rename_map
         return f"{bang}[[{rebuilt}]]"
 
     return _LINK_RE.sub(_sub, text), count
+
+
+# --- Link rebasing for pasted text --------------------------------------------
+
+# A markdown link or image whose destination is <wrapped> (may hold spaces) or
+# bare; `tail` is an optional "title" plus padding. Named groups throughout so it
+# composes with the code-span alternative in _rebase_text.
+_REBASE_MD_LINK_RE = (r'(?P<mdbang>!?)\[(?P<label>[^\]\n]*)\]\(\s*'
+                      r'(?:<(?P<angle>[^>\n]+)>|(?P<bare>[^)\s]+))(?P<tail>[^)\n]*)\)')
+_REBASE_WIKI_RE = r'(?P<wbang>!?)\[\[(?P<inner>[^\]\n]+)\]\]'
+_STASH_TOKEN_RE = re.compile("\x00(\\d+)\x00")
+
+
+def _stash_code_and_math(text: str) -> tuple[str, list[str]]:
+    """``text`` with fenced blocks and math swapped for opaque tokens: links shown
+    inside code or math are markup, not links. Inline code is skipped by the
+    caller's regex. Undo with _unstash."""
+    saved: list[str] = []
+
+    def keep(s: str) -> str:
+        saved.append(s)
+        return f"\x00{len(saved) - 1}\x00"
+
+    text = md_syntax.replace_top_level_fences(text, lambda lang, body, block: keep(block))
+    for rx in md_syntax._MATH_SPAN_RES:
+        text = rx.sub(lambda m: m.group(0) if m.group("code") else keep(m.group(0)), text)
+    return text, saved
+
+
+def _unstash(text: str, saved: list[str]) -> str:
+    # A math span can swallow a fence token, so restore until none are left.
+    for _ in range(3):
+        if "\x00" not in text:
+            break
+        text = _STASH_TOKEN_RE.sub(lambda m: saved[int(m.group(1))], text)
+    return text
+
+
+def _wiki_href(vault: str, rel: str, fragment: str = "") -> str:
+    """Root-absolute /wiki/ URL for a vault-relative file (``.md`` dropped)."""
+    link = rel[:-3] if rel.lower().endswith(".md") else rel
+    return f"/wiki/{vault}/{quote(link, safe='/')}" + (f"#{fragment}" if fragment else "")
+
+
+def _md_label(text: str) -> str:
+    """Link text with the characters that would end it early escaped (the
+    markdownLink counterpart in edit_paste.js)."""
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _rebase_text(text, from_dir, to_dir, by_stem, *, from_doc=None, other_vault=None,
+                 keep_anchors=frozenset()):
+    """Rewrite the links in ``text`` written on a page in ``from_dir`` so they still
+    reach the same files from a page in ``to_dir``; return (new_text, count).
+
+    ``by_stem`` indexes the SOURCE vault. ``from_doc`` is the source page's doc_id
+    (targets of ``[[#H]]`` / ``(#h)``), or None for an unsaved page. ``other_vault``
+    is the source vault's slug when the destination is in a different vault:
+    wikilinks can't cross vaults, so links become root-absolute ``/wiki/`` URLs.
+    Anchor-only links whose anchor is in ``keep_anchors`` (_anchor_key form) are
+    left alone: their heading travels with the text.
+
+    Wikilinks follow _rewrite_text's rule (rewritten only when the same text would
+    resolve elsewhere from ``to_dir``). Relative markdown links/images are
+    folder-relative, so their path is recomputed. Targets that don't resolve
+    (planned pages, already-broken links) are left as written."""
+    from config import IMAGE_FILE_TYPES
+    from src.markdown_extensions import _ABSOLUTE_URL_RE, normalize_anchor
+
+    def wikilink(m):
+        bang, inner = m.group("wbang"), m.group("inner")
+        target_part, pipe, alias = inner.partition("|")
+        target, hashsep, anchor = target_part.partition("#")
+        t = target.strip()
+        if not t and hashsep and _anchor_key(anchor) in keep_anchors:
+            return None
+        resolved = resolve_linkpath(t, from_dir, by_stem=by_stem) if t else from_doc
+        if resolved is None:
+            return None
+        if other_vault is None:
+            if t and resolve_linkpath(t, to_dir, by_stem=by_stem) == resolved:
+                return None
+            new_t = _shortest_link(resolved, to_dir, by_stem, t.startswith("/"))
+            return f"{bang}[[{new_t}{hashsep}{anchor}{pipe}{alias}]]"
+        a = anchor.strip()
+        frag = (a if a.startswith("^") else normalize_anchor(a)) if hashsep else ""
+        href = _wiki_href(other_vault, resolved, frag)
+        base = resolved.rsplit("/", 1)[-1]
+        if bang and base.rsplit(".", 1)[-1].lower() in IMAGE_FILE_TYPES:
+            return f"![{_md_label(base)}]({href})"
+        # Doc and file embeds can't transclude across vaults: a plain link instead.
+        stem = base[:-3] if base.lower().endswith(".md") else base
+        label = alias.strip() or ((t or stem) + (f"#{a}" if hashsep else ""))
+        return f"[{_md_label(label)}]({href})"
+
+    def md_link(m):
+        group = "angle" if m.group("angle") is not None else "bare"
+        dest = m.group(group)
+        path, hashsep, frag = dest.partition("#")
+        if not path:
+            if not hashsep or from_doc is None or _anchor_key(unquote(frag)) in keep_anchors:
+                return None
+            target = from_doc  # (#heading) addressed the page it was written on
+        else:
+            if _ABSOLUTE_URL_RE.match(path) or "?" in path:
+                return None
+            target = posixpath.normpath(posixpath.join(from_dir, unquote(path)))
+            if target == ".." or target.startswith("../"):
+                return None
+            key = target[:-3] if target.lower().endswith(".md") else target
+            if resolve_linkpath("/" + key, "", by_stem=by_stem) is None:
+                return None
+        if other_vault is not None:
+            new = _wiki_href(other_vault, target)
+        else:
+            new = posixpath.relpath(target, to_dir or ".")
+            if group == "bare" and ("%" in path or " " in new):
+                new = quote(new, safe="/")
+        new_dest = new + (hashsep + frag if hashsep else "")
+        if new_dest == dest:
+            return None
+        s, off = m.group(0), m.start()
+        a, b = m.span(group)
+        return s[:a - off] + new_dest + s[b - off:]
+
+    body, saved = _stash_code_and_math(text)
+    rx = re.compile(rf"(?P<code>{md_syntax.CODE_SPAN_RE})|{_REBASE_WIKI_RE}|{_REBASE_MD_LINK_RE}",
+                    re.DOTALL)
+    count = 0
+
+    def _sub(m):
+        nonlocal count
+        if m.group("code") is not None:
+            return m.group(0)
+        new = wikilink(m) if m.group("inner") is not None else md_link(m)
+        if new is None or new == m.group(0):
+            return m.group(0)
+        count += 1
+        return new
+
+    out = rx.sub(_sub, body)
+    if not count:
+        return text, 0
+    return _unstash(out, saved), count
+
+
+def rebase_links(text: str, from_vault: str, from_source: str,
+                 to_vault: str, to_source: str) -> tuple[str, int]:
+    """``text`` copied from page ``from_source`` (vault-relative, extension-less) in
+    ``from_vault``, with its links rewritten for pasting into ``to_source`` in
+    ``to_vault``. Returns (text, links_rewritten); the text is returned unchanged
+    when nothing needed rewriting. See _rebase_text."""
+    from src import vault_index
+    from_source, to_source = from_source.strip("/"), to_source.strip("/")
+    if from_vault == to_vault and from_source == to_source:
+        return text, 0
+    _, by_stem = vault_index.get_index(from_vault)
+    from_doc = resolve_linkpath("/" + from_source, "", by_stem=by_stem) if from_source else None
+    return _rebase_text(text, _dir(from_source), _dir(to_source), by_stem, from_doc=from_doc,
+                        other_vault=None if from_vault == to_vault else from_vault)
+
+
+# --- Moving a section to another page -----------------------------------------
+
+class SectionMoveError(ValueError):
+    """A section move that can't be done; the message is shown to the user."""
+
+
+def _anchor_key(anchor: str) -> str:
+    """How an anchor is compared: a `^blockid` as written, a heading by its slug."""
+    from src.markdown_extensions import normalize_anchor
+    a = anchor.strip()
+    return a if a.startswith("^") else normalize_anchor(a)
+
+
+def moved_anchors(document: str, section: dict) -> set[str]:
+    """Anchor keys (see _anchor_key) that leave with ``section``: its headings and
+    its subsections' whose slug FIRST appears inside it (a link resolves to the first
+    heading with its slug, so an earlier duplicate keeps the links), plus the
+    ``^blockid`` markers inside it."""
+    from src import md_sections
+    start, end = md_sections.section_start(document, section), section["content_end"]
+    first: dict[str, int] = {}
+    for s in md_sections.parse_sections(document):
+        if s["level"] > 0:
+            first.setdefault(_anchor_key(s["heading_text"]), md_sections.section_start(document, s))
+    moved = {key for key, at in first.items() if start <= at < end}
+    moved |= {"^" + b for b in md_sections.block_ids(document[start:end])}
+    return moved
+
+
+def retarget_section_links(text, text_dir, implicit_doc, src_doc, dest_doc, moved, by_stem):
+    """Point links at a moved section's anchors to its new page; return
+    (new_text, count).
+
+    ``text`` lives on page ``implicit_doc`` in ``text_dir``, which is what
+    anchor-only links (``[[#H]]``, ``(#h)``) name. A link changes only when it
+    resolves to ``src_doc`` AND its anchor is in ``moved`` (see moved_anchors); it
+    then names ``dest_doc`` (anchor-only when that is the page the text is on).
+    Code and math are left alone, as in _rebase_text."""
+    from src.markdown_extensions import _ABSOLUTE_URL_RE
+
+    def wikilink(m):
+        bang, inner = m.group("wbang"), m.group("inner")
+        target_part, pipe, alias = inner.partition("|")
+        target, hashsep, anchor = target_part.partition("#")
+        if not hashsep or _anchor_key(anchor) not in moved:
+            return None
+        t = target.strip()
+        resolved = resolve_linkpath(t, text_dir, by_stem=by_stem) if t else implicit_doc
+        if resolved != src_doc:
+            return None
+        new_t = "" if dest_doc == implicit_doc else _shortest_link(
+            dest_doc, text_dir, by_stem, t.startswith("/"))
+        return f"{bang}[[{new_t}#{anchor}{pipe}{alias}]]"
+
+    def md_link(m):
+        group = "angle" if m.group("angle") is not None else "bare"
+        dest = m.group(group)
+        path, hashsep, frag = dest.partition("#")
+        if not hashsep or _anchor_key(unquote(frag)) not in moved:
+            return None
+        if not path:
+            target = implicit_doc
+        else:
+            if _ABSOLUTE_URL_RE.match(path) or "?" in path:
+                return None
+            joined = posixpath.normpath(posixpath.join(text_dir, unquote(path)))
+            key = joined[:-3] if joined.lower().endswith(".md") else joined
+            target = resolve_linkpath("/" + key, "", by_stem=by_stem)
+        if target != src_doc:
+            return None
+        if dest_doc == implicit_doc:
+            new = ""
+        else:
+            new = posixpath.relpath(dest_doc, text_dir or ".")
+            if group == "bare" and ("%" in path or " " in new):
+                new = quote(new, safe="/")
+        s, off = m.group(0), m.start()
+        a, b = m.span(group)
+        return s[:a - off] + f"{new}#{frag}" + s[b - off:]
+
+    body, saved = _stash_code_and_math(text)
+    rx = re.compile(rf"(?P<code>{md_syntax.CODE_SPAN_RE})|{_REBASE_WIKI_RE}|{_REBASE_MD_LINK_RE}",
+                    re.DOTALL)
+    count = 0
+
+    def _sub(m):
+        nonlocal count
+        if m.group("code") is not None:
+            return m.group(0)
+        new = wikilink(m) if m.group("inner") is not None else md_link(m)
+        if new is None or new == m.group(0):
+            return m.group(0)
+        count += 1
+        return new
+
+    out = rx.sub(_sub, body)
+    if not count:
+        return text, 0
+    return _unstash(out, saved), count
+
+
+def plan_section_move(buffer: str, cursor: int, src_doc: str, dest_doc: str, by_stem: dict,
+                      dest_text: str | None = None,
+                      referrer_texts: dict[str, str] | None = None) -> dict:
+    """The texts a section move produces, without writing anything.
+
+    The section at ``cursor`` in ``buffer`` (page ``src_doc``, as in the editor)
+    goes to the end of ``dest_doc`` (``dest_text``, or a new page when None), and a
+    ``![[Dest#Heading]]`` transclusion takes its place. Its links are rebased for the
+    new folder, and links to its headings and blocks - in the moved text, the rest of
+    the source, the destination and ``referrer_texts`` ({doc_id: text}) - follow it.
+    ``by_stem`` indexes the vault as it will be, the destination included.
+
+    Returns {heading, source_text, dest_text, referrers: {doc_id: text} (changed
+    ones only), links_updated}. Raises SectionMoveError."""
+    from src import md_sections
+    from src.markdown_extensions import normalize_anchor
+
+    section = md_sections.section_at(buffer, cursor)
+    if section is None or section["level"] == 0:
+        raise SectionMoveError("Put the caret in a section with a heading to move it.")
+    if dest_doc == src_doc:
+        raise SectionMoveError("The destination is this page.")
+    heading = section["heading_text"]
+    if dest_text is not None and any(
+            s["level"] > 0 and normalize_anchor(s["heading_text"]) == normalize_anchor(heading)
+            for s in md_sections.parse_sections(dest_text)):
+        raise SectionMoveError(f'{dest_doc} already has a heading "{heading}", so links to '
+                               "this section could not tell the two apart.")
+
+    moved = moved_anchors(buffer, section)
+    src_dir, dest_dir = _dir(src_doc), _dir(dest_doc)
+
+    def retarget(text, text_dir, page):
+        return retarget_section_links(text, text_dir, page, src_doc, dest_doc, moved, by_stem)
+
+    # The section, rebased for its new folder; its links to headings moving with it
+    # stay anchor-only, links to the rest of the source name the source.
+    moved_text, n1 = _rebase_text(md_sections.section_slice(buffer, section), src_dir,
+                                  dest_dir, by_stem, from_doc=src_doc, keep_anchors=moved)
+    moved_text, n2 = retarget(moved_text, dest_dir, dest_doc)
+
+    anchor = heading if not any(c in heading for c in "[]|#") else normalize_anchor(heading)
+    stub = f"![[{_shortest_link(dest_doc, src_dir, by_stem, False)}#{anchor}]]"
+    source_text, n3 = retarget(md_sections.replace_whole_section(buffer, section, stub),
+                               src_dir, src_doc)
+
+    n4 = 0
+    if dest_text is None:
+        new_dest = md_sections.append_text("", moved_text)
+    else:
+        retargeted, n4 = retarget(dest_text, dest_dir, dest_doc)
+        new_dest = md_sections.append_text(retargeted, moved_text)
+
+    referrers: dict[str, str] = {}
+    n5 = 0
+    for rel, text in (referrer_texts or {}).items():
+        if rel in (src_doc, dest_doc):
+            continue
+        new_text, n = retarget(text, _dir(rel), rel)
+        if n:
+            referrers[rel] = new_text
+            n5 += n
+
+    return {"heading": heading, "source_text": source_text, "dest_text": new_dest,
+            "referrers": referrers, "links_updated": n1 + n2 + n3 + n4 + n5}
+
+
+def anchored_referrers(vault_id: str, doc_id: str) -> list[str]:
+    """Pages with a ``#anchor`` link or embed to ``doc_id`` (edges table, so as
+    current as the last reindex)."""
+    conn = _get_pg_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT DISTINCT source_doc_id FROM edges WHERE vault_id = %s "
+            "AND target_doc_id = %s AND position('#' in target_title) > 0",
+            (vault_id, doc_id))
+        return [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def write_referrers(vault_id: str, texts: dict[str, str]) -> list[str]:
+    """Write link-rewritten pages the way the move rewriter does: as a system
+    consequence (no document.modified), keeping each page's own line endings. The
+    watcher reindexes and commits them. Returns the doc_ids written."""
+    from src.events import mark_writer
+    from src.wikidoc import WikiDoc
+    written = []
+    for rel, text in texts.items():
+        pair = WikiDoc.read_text(vault_id, rel)
+        if pair is None:
+            logger.warning("write_referrers: page missing on disk: %s", rel)
+            continue
+        mark_writer(vault_id, rel, "system")
+        WikiDoc.write_text(vault_id, rel, text, eol=pair[1])
+        written.append(rel)
+    return written
 
 
 def _rewrite_inbound_links_sync(rename_map: dict[str, str]) -> list[str]:

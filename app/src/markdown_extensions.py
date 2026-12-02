@@ -150,6 +150,15 @@ class WikiLinkInlineProcessor(InlineProcessor):
             page_name, anchor = page_part, None
             normalized_anchor = None
 
+        # [[#Heading]] names a heading on this page: a same-page fragment link.
+        if anchor is not None and not page_name.strip():
+            el = etree.Element("a")
+            el.set("href", f"#{normalized_anchor}")
+            el.set("class", "wikilink")
+            el.set("title", anchor)
+            el.text = link_text if link_text is not None else anchor.strip()
+            return el, m.start(0), m.end(0)
+
         # Resolve the link to a real vault file the way Obsidian does: a vault-global
         # match by basename or path-suffix, with proximity to the current document
         # breaking ties. The resolver returns the target's vault-relative path, or
@@ -237,19 +246,61 @@ class WikiLinkExtension(Extension):
         )
 
 
+# Obsidian's image embed size suffix: ![[img.png|300]] or ![[img.png|300x200]].
+_EMBED_SIZE_RE = re.compile(r"(\d+)(?:x(\d+))?")
+
+
 class ImageEmbedInlineProcessor(InlineProcessor):
+    """``![[image.png]]`` as an <img>; an optional ``|300`` / ``|300x200`` sets its
+    size, any other ``|text`` is its alt text.
+
+    With a vault and resolver bound, an image target resolves vault-globally the way
+    wikilinks and canvas/file embeds do, so the src is root-absolute. Unresolved
+    targets, and renders without a vault, keep the target as a folder-relative src."""
+
+    def __init__(self, pattern, md, vault="", current_path="", resolve_callback=_no_resolver):
+        super().__init__(pattern, md)
+        self.vault = vault
+        self.current_path = current_path
+        self.resolve_callback = resolve_callback
+
     def handleMatch(self, m, data):
-        src = m.group(1)
+        target, _, tail = m.group(1).partition("|")
+        target, tail = target.strip(), tail.strip()
+        src = target
+        ext = target.rsplit(".", 1)[-1].lower() if "." in target else ""
+        if self.vault and ext in IMAGE_FILE_TYPES and self.resolve_callback is not _no_resolver:
+            resolved = self.resolve_callback(target, self.current_path)
+            if resolved:
+                src = f"/wiki/{self.vault}/{quote(resolved, safe='/')}"
         img = etree.Element("img")
         img.set("src", src)
-        img.set("alt", "")
+        size = _EMBED_SIZE_RE.fullmatch(tail)
+        if size:
+            img.set("width", size.group(1))
+            if size.group(2):
+                img.set("height", size.group(2))
+        img.set("alt", "" if size else tail)
         return img, m.start(0), m.end(0)
 
 
 class ImageEmbedExtension(Extension):
+    def __init__(self, **kwargs):
+        self.config = {
+            "vault": ["", "Vault id for building /wiki image URLs (none: folder-relative)"],
+            "current_path": ["", "Source doc path, for proximity tie-breaks"],
+            "resolve_callback": [
+                _no_resolver,
+                "Obsidian-style resolver (target, source_dir) -> vault-rel path|None",
+            ],
+        }
+        super().__init__(**kwargs)
+
     def extendMarkdown(self, md):
+        # Above the wikilink pattern (175), which would otherwise claim the [[...]]
+        # inside ![[...]]: equal priorities fall back to registration order.
         md.inlinePatterns.register(
-            ImageEmbedInlineProcessor(EMBED_RE, md), "image_embed", 175
+            ImageEmbedInlineProcessor(EMBED_RE, md, **self.getConfigs()), "image_embed", 176
         )
 
 

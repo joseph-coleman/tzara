@@ -8,7 +8,9 @@
    The slash command menu is data-driven: on init it fetches
    GET /api/edit/commands and renders whatever the server says is
    available. Adding a new writing command therefore only requires
-   editing app/src/edit_assist.py.
+   editing app/src/edit_assist.py. A command whose first step runs in the
+   browser has its kind claimed by another script via
+   EditAssist.registerKind (edit_paste.js: smart_paste, describe_image).
 
    Trigger:
      - Type "/" at start of line / after whitespace, no selection:
@@ -31,6 +33,12 @@
    and update() reads them back; without one (selection- and keyboard-
    triggered menus), keydowns are intercepted before CodeMirror sees
    them, so the doc and any selection are left untouched.
+
+   Groups: a command with a `group` lives under a "Name ›" row that opens
+   in place (Enter / ArrowRight / click; ArrowLeft or the "‹ Name" header goes
+   back; Esc still closes the whole menu). Any filter text flattens the menu
+   so every command is reachable by typing alone. slashMenuRows() owns
+   the rules.
 
    Streaming: fetch /api/edit/assist (SSE), append tokens into a
    StateField, render via Decoration.mark + Decoration.widget.
@@ -128,10 +136,42 @@
     return fm ? fm.end : 0;
   }
 
+  // Pure, so it lives outside buildExtension and is exported (edit_copy.js).
+  function fenceAround(docText, pos) {
+    // The fenced code block containing `pos`, or null. A fence spans blank
+    // lines, so blockAt's paragraph rule would otherwise cut one in half.
+    // Closing rule matches the renderer's: same delimiter character, at least
+    // as long as the opener, and no info string - which is what makes a
+    // 4-backtick fence safely contain 3-backtick fences (nested fences are
+    // real in this vault - see the help docs).
+    const re = /^[ \t]*(`{3,}|~{3,})(.*)$/gm;
+    let open = null, m;
+    while ((m = re.exec(docText)) !== null) {
+      const lineEnd = m.index + m[0].length;
+      if (!open) {
+        open = { start: m.index, marker: m[1] };
+      } else if (m[1][0] === open.marker[0]
+                 && m[1].length >= open.marker.length && !m[2].trim()) {
+        if (pos >= open.start && pos <= lineEnd) {
+          return { from: open.start, to: lineEnd };
+        }
+        open = null;
+      }
+    }
+    // An unclosed fence runs to the end of the buffer.
+    if (open && pos >= open.start) return { from: open.start, to: docText.length };
+    return null;
+  }
+
   // The suggestion field is built per buildExtension() call, so capture the live one
   // here to back the hasPending() export. Other editor overlays (the unified diff in
   // edit.html) decorate the same lines and need to know when a proposal is up.
   let activeSuggestionField = null;
+  // startAssist lives inside buildExtension's closure; the bridge EditAssist.run uses.
+  let activeStartAssist = null;
+  // Command kinds another editor script runs in the browser: kind -> handler(view, cmd).
+  // The "/" menu hands a chosen command of a registered kind to its handler.
+  const clientKinds = {};
 
   function buildExtension() {
     const cm = window.CMEditor;
@@ -970,13 +1010,76 @@
       }
     }
 
+    // Rows for the "/" menu. `commands` are the VISIBLE ones in registry order;
+    // `group` is the open group's key (see keyOf below) or null at the top level.
+    // Leaves are { cmd, crumb } - crumb is the group name shown before the label
+    // when the row appears outside its group. Group rows are
+    // { group, label, children }, placed where the group's first member is.
+    //   - top level, no filter: ungrouped commands + one row per group; a group
+    //     with a single member shows that member instead.
+    //   - top level, filtered: no group rows - every command whose
+    //     "group label" text contains all the filter's words, so typing never
+    //     requires knowing which group a command lives in.
+    //   - inside a group: that group's members, narrowed by the filter.
+    // Group names compare case-insensitively and without any leading emoji or
+    // symbols, so an editor tool's `group: Convert` joins "⇄ Convert"; the
+    // first spelling seen is shown (built-ins come first).
+    function slashMenuRows(commands, group, filter) {
+      const nameOf = (c) => (typeof c.group === "string" ? c.group.trim() : "");
+      const keyOf = (n) => {
+        const lower = n.toLowerCase();
+        return lower.replace(/^[^\p{L}\p{N}]+/u, "") || lower;
+      };
+      const spelling = new Map();
+      for (const c of commands) {
+        const n = nameOf(c);
+        if (n && !spelling.has(keyOf(n))) spelling.set(keyOf(n), n);
+      }
+      const crumbOf = (c) => {
+        const n = nameOf(c);
+        return n ? spelling.get(keyOf(n)) : "";
+      };
+      const tokens = String(filter || "").toLowerCase().split(/\s+/).filter(Boolean);
+      const matches = (c) => {
+        const hay = (crumbOf(c) + " " + c.label).toLowerCase();
+        return tokens.every(t => hay.includes(t));
+      };
+
+      if (group) {
+        return commands
+          .filter(c => nameOf(c) && keyOf(nameOf(c)) === group && matches(c))
+          .map(c => ({ cmd: c, crumb: "" }));
+      }
+      if (tokens.length) {
+        return commands.filter(matches).map(c => ({ cmd: c, crumb: crumbOf(c) }));
+      }
+      const rows = [];
+      const byKey = new Map();
+      for (const c of commands) {
+        const n = nameOf(c);
+        if (!n) { rows.push({ cmd: c, crumb: "" }); continue; }
+        const key = keyOf(n);
+        let row = byKey.get(key);
+        if (!row) {
+          row = { group: key, label: spelling.get(key), children: [] };
+          byKey.set(key, row);
+          rows.push(row);
+        }
+        row.children.push(c);
+      }
+      return rows.map(r => (r.children && r.children.length === 1)
+        ? { cmd: r.children[0], crumb: r.label }
+        : r);
+    }
+
     // Whether an open menu swallows this keydown. Mirrors the branches in the
     // menu's onKey, kept as one predicate so the off-screen reveal can't drift
     // out of sync with what is actually consumed. Keys that fall through to
     // CodeMirror are left alone - PageDown while the menu is parked should keep
     // scrolling the document, not yank the view back to the caret.
     function menuConsumesKey(e, menu) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter") return true;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter"
+          || e.key === "ArrowLeft" || e.key === "ArrowRight") return true;
       // A menu opened over a typed "/" filters through the document instead,
       // and CM scrolls the caret in on every inserted character by itself.
       if (!menu || menu.slashStart != null) return false;
@@ -988,10 +1091,19 @@
     const slashTrigger = ViewPlugin.fromClass(class {
       constructor(view) {
         this.view = view;
-        // { el, mode: "cursor"|"selection", slashStart, items, idx, filter, ... }
+        // { el, mode: "cursor"|"selection", slashStart, group, idx, filter, ... }
         // slashStart is the doc offset of a literal typed "/", or null when the
         // menu was opened by keyboard (nothing to strip, filter via keydowns).
+        // group is the open group's key, or null at the top level.
         this.menu = null;
+      }
+
+      // A group row is usable when any member is; a leaf when its command is.
+      rowEnabled(row) {
+        if (!row) return false;
+        return row.children
+          ? row.children.some(c => this.isEnabled(c))
+          : this.isEnabled(row.cmd);
       }
 
       isEnabled(cmd) {
@@ -1046,7 +1158,12 @@
             this.closeMenuDeferred();
             return;
           }
-          this.menu.filter = text.slice(1).toLowerCase();
+          const filter = text.slice(1).toLowerCase();
+          // A new filter can swap grouped rows for flattened ones, so the old
+          // index means nothing; start from the first match (as keydown
+          // filtering does).
+          if (filter !== this.menu.filter) this.menu.idx = 0;
+          this.menu.filter = filter;
           this.renderMenu();
           return;
         }
@@ -1156,9 +1273,17 @@
             this.advanceIdx(-1);
           } else if (e.key === "Enter") {
             e.preventDefault();
-            const filtered = this.filteredItems();
-            const item = filtered[this.menu.idx];
-            if (item && this.isEnabled(item)) this.choose(item);
+            this.activate(this.rows()[this.menu.idx]);
+          } else if (e.key === "ArrowRight") {
+            // Always swallowed: a caret moving under an open menu would leave it
+            // anchored to a spot the user has left (or collapse the selection a
+            // selection-scope command is about to read).
+            e.preventDefault();
+            const row = this.rows()[this.menu.idx];
+            if (row && row.children) this.activate(row);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            this.closeGroup();
           } else if (this.menu && this.menu.slashStart == null) {
             // No "/" in the doc: intercept filter keys before CodeMirror sees
             // them, so the user's selection (selection-triggered) or the word
@@ -1195,33 +1320,63 @@
         this.menu = {
           el, mode, anchorPos, slashStart,
           filter: "",
+          group: null,
+          groupLabel: "",
           idx: 0,
           onKey, onMouse,
         };
         // Populate before handing to the tooltip manager so it measures the
-        // real height when placing/flipping. Cursor-mode filter keystrokes are
-        // doc changes, so the manager repositions automatically; selection mode
-        // only ever shrinks the list, so the initial placement stays valid.
+        // real height when placing/flipping. Later size changes (filtering, or
+        // opening a group, which can make the list taller) need nothing extra:
+        // the manager watches the tooltip's DOM with a ResizeObserver and
+        // re-places it, flipping above if it no longer fits below.
         this.renderMenu();
         view.dispatch({ effects: slashSlot.setEffect.of(elementTooltip(anchorPos, el)) });
       }
 
-      filteredItems() {
+      rows() {
         const m = this.menu;
         if (!m) return [];
-        const visible = COMMANDS.filter(c => this.isVisible(c));
-        if (!m.filter) return visible;
-        return visible.filter(c => c.label.toLowerCase().includes(m.filter));
+        return slashMenuRows(COMMANDS.filter(c => this.isVisible(c)), m.group, m.filter);
+      }
+
+      // Enter/click on a row: a group opens in place, a command runs.
+      activate(row) {
+        if (!this.rowEnabled(row)) return;
+        if (row.children) this.openGroup(row);
+        else this.choose(row.cmd);
+      }
+
+      // Opening and closing a group only changes what the menu lists; the doc is
+      // never touched, so a typed "/" and its filter chars stay where they are.
+      openGroup(row) {
+        const m = this.menu;
+        m.group = row.group;
+        m.groupLabel = row.label;
+        m.idx = 0;
+        this.renderMenu();
+      }
+
+      closeGroup() {
+        const m = this.menu;
+        if (!m || !m.group) return;
+        const key = m.group;
+        m.group = null;
+        m.groupLabel = "";
+        // Land back on the group's own row (absent while a filter flattens the list).
+        const at = this.rows().findIndex(r => r.group === key);
+        m.idx = at >= 0 ? at : 0;
+        this.renderMenu();
       }
 
       advanceIdx(direction) {
-        const items = this.filteredItems();
+        const items = this.rows();
         if (!items.length) return;
         let i = this.menu.idx + direction;
         for (let tries = 0; tries < items.length; tries++) {
           if (i < 0) i = items.length - 1;
           if (i >= items.length) i = 0;
-          if (this.isEnabled(items[i])) { this.menu.idx = i; this.renderMenu(); return; }
+          if (this.rowEnabled(items[i])) { this.menu.idx = i; this.renderMenu(); return; }
           i += direction;
         }
       }
@@ -1229,13 +1384,26 @@
       renderMenu() {
         const m = this.menu;
         if (!m) return;
-        const items = this.filteredItems();
+        const items = this.rows();
         // Clamp idx to a valid enabled item if possible
-        if (items.length && !this.isEnabled(items[m.idx] || {})) {
-          const firstEnabled = items.findIndex(c => this.isEnabled(c));
+        if (items.length && !this.rowEnabled(items[m.idx])) {
+          const firstEnabled = items.findIndex(r => this.rowEnabled(r));
           m.idx = firstEnabled >= 0 ? firstEnabled : 0;
         }
         m.el.innerHTML = "";
+
+        // Inside a group: a pinned header naming it, which doubles as the way
+        // back for the mouse (ArrowLeft for the keyboard).
+        if (m.group) {
+          const crumb = document.createElement("div");
+          crumb.className = "slash-menu-crumb";
+          crumb.textContent = "‹ " + m.groupLabel;
+          crumb.addEventListener("mousedown", e => {
+            e.preventDefault();
+            this.closeGroup();
+          });
+          m.el.appendChild(crumb);
+        }
 
         if (m.filter) {
           const hint = document.createElement("div");
@@ -1262,22 +1430,43 @@
         // signals it is there, and the built-in commands never had one at all.
         const detail = document.createElement("div");
         detail.className = "slash-menu-detail";
+        // A group row has no description of its own; listing its members says
+        // what opening it will show.
         const setDetail = (item) => {
-          detail.textContent = (item && item.description) || "";
+          if (!item) detail.textContent = "";
+          else if (item.children) detail.textContent = item.children.map(c => c.label).join(" · ");
+          else detail.textContent = item.cmd.description || "";
         };
 
         let activeRow = null;
         items.forEach((item, i) => {
-          const enabled = this.isEnabled(item);
+          const enabled = this.rowEnabled(item);
           const row = document.createElement("div");
           const active = i === m.idx && enabled;
           row.className = "slash-menu-item"
+            + (item.children ? " slash-menu-group" : "")
             + (active ? " active" : "")
             + (enabled ? "" : " disabled");
-          row.textContent = item.label;
+          if (item.children) {
+            const label = document.createElement("span");
+            label.className = "slash-menu-group-label";
+            label.textContent = item.label;
+            const chevron = document.createElement("span");
+            chevron.className = "slash-menu-chevron";
+            chevron.textContent = "›";
+            row.append(label, chevron);
+          } else {
+            if (item.crumb) {
+              const prefix = document.createElement("span");
+              prefix.className = "slash-menu-crumb-prefix";
+              prefix.textContent = item.crumb + " › ";
+              row.appendChild(prefix);
+            }
+            row.appendChild(document.createTextNode(item.cmd.label));
+          }
           row.addEventListener("mousedown", e => {
             e.preventDefault();
-            if (enabled) this.choose(item);
+            if (enabled) this.activate(item);
           });
           // Preview on hover WITHOUT moving m.idx: re-rendering on mouse move
           // would rebuild the list under the pointer.
@@ -1349,6 +1538,11 @@
           // the slot last instead of being wiped. (Selection mode has no slash to
           // remove and no deferred clear, so deferring is harmless there too.)
           setTimeout(() => openPromptInput(view, cmd, anchorPos), 0);
+        } else if (clientKinds[cmd.kind]) {
+          // A kind registered by another script (registerKind). Deferred past the
+          // slash cleanup, like the prompt input.
+          const handler = clientKinds[cmd.kind];
+          setTimeout(() => handler(view, cmd), 0);
         } else {
           startAssist(view, cmd);
         }
@@ -1453,7 +1647,9 @@
       }
     }
 
-    async function startAssist(view, cmd, instruction = "") {
+    activeStartAssist = startAssist;   // function declaration: hoisted, safe to assign here
+
+    async function startAssist(view, cmd, instruction = "", clipboard = "") {
       // Non-LLM kinds bypass the ghost-text streaming pipeline entirely.
       // They have their own UI flow (e.g. autolink renders a picker).
       if (cmd.kind === "autolink") {
@@ -1601,7 +1797,7 @@
             path, frontmatter,
             content, cursor_offset: cursorOffset,
             selection_start: selStart, selection_end: selEnd,
-            instruction,
+            instruction, clipboard,
           }),
         });
         if (!resp.ok || !resp.body) {
@@ -1896,32 +2092,6 @@
       return m ? fromPos + m.index : docText.length;
     }
 
-    function fenceAround(docText, pos) {
-      // The fenced code block containing `pos`, or null. A fence spans blank
-      // lines, so the paragraph rule below would otherwise cut one in half.
-      // Closing rule matches the renderer's: same delimiter character, at least
-      // as long as the opener, and no info string - which is what makes a
-      // 4-backtick fence safely contain 3-backtick fences (nested fences are
-      // real in this vault - see the help docs).
-      const re = /^[ \t]*(`{3,}|~{3,})(.*)$/gm;
-      let open = null, m;
-      while ((m = re.exec(docText)) !== null) {
-        const lineEnd = m.index + m[0].length;
-        if (!open) {
-          open = { start: m.index, marker: m[1] };
-        } else if (m[1][0] === open.marker[0]
-                   && m[1].length >= open.marker.length && !m[2].trim()) {
-          if (pos >= open.start && pos <= lineEnd) {
-            return { from: open.start, to: lineEnd };
-          }
-          open = null;
-        }
-      }
-      // An unclosed fence runs to the end of the buffer.
-      if (open && pos >= open.start) return { from: open.start, to: docText.length };
-      return null;
-    }
-
     function blockAt(docText, pos) {
       // The block containing `pos`: a fenced block if we're inside one, else the
       // run of text between blank lines. Returns null when there is no block -
@@ -2157,5 +2327,16 @@
     // True while a suggestion is on screen (streaming, ready, error or notice).
     hasPending: (state) =>
       activeSuggestionField ? state.field(activeSuggestionField, false) != null : false,
+    // Claim a command kind for the "/" menu: handler(view, cmd) runs when one is chosen.
+    registerKind: (kind, handler) => { clientKinds[kind] = handler; },
+    // The server's command object for `id`, or null before the list loads.
+    command: (id) => COMMANDS.find((c) => c.id === id) || null,
+    // {from, to} of the fenced code block containing `pos` (fence lines included),
+    // or null - the same fence rule the "/" menu's block scopes use.
+    fenceAround,
+    // Stream `cmd` into the usual accept/reject proposal; `clipboard` is the pasted
+    // text for smart_paste.
+    run: (view, cmd, { clipboard = "" } = {}) =>
+      activeStartAssist ? activeStartAssist(view, cmd, "", clipboard) : undefined,
   };
 })();

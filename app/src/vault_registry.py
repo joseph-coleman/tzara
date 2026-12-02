@@ -450,6 +450,33 @@ def list_vaults(include_system: bool = False) -> list[dict]:
     return out
 
 
+# (checked_at, slug). The header/footer call home_vault() on every vault-less render,
+# so the same TTL as the config cache rations the stat (and the rare full scan).
+_home_vault_cache: tuple[float, str] | None = None
+
+
+def home_vault() -> str:
+    """The vault that pages with no vault context (management, settings, 404s) link
+    into: DEFAULT_VAULT if it exists, else the first user vault, else SYSTEM_VAULT.
+
+    The system vault is last because it is hidden from the switcher and /vaults;
+    making it the implicit "current" vault would surface its agents/help tree as the
+    user's home.
+    """
+    global _home_vault_cache
+    now = time.monotonic()
+    hit = _home_vault_cache
+    if hit is not None and (now - hit[0]) < _TTL_SECONDS:
+        return hit[1]
+    if vault_exists(DEFAULT_VAULT):
+        slug = DEFAULT_VAULT
+    else:
+        user_vaults = list_vaults()
+        slug = user_vaults[0]["vault_id"] if user_vaults else SYSTEM_VAULT
+    _home_vault_cache = (now, slug)
+    return slug
+
+
 # ---------------------------------------------------------------------------
 # System-vault membership (hot-path safe)
 # ---------------------------------------------------------------------------

@@ -142,6 +142,8 @@ function uploadFile(uploadId, file) {
         const formData = new FormData();
         formData.append('file', file);
         formData.append("document_name", document_name);
+        // Set by paste (edit_paste.js): keep an existing file of the same name.
+        if (file.noOverwrite) formData.append("no_overwrite", "1");
 
         // Create XMLHttpRequest for progress tracking
         const xhr = new XMLHttpRequest();
@@ -180,14 +182,25 @@ function uploadFile(uploadId, file) {
                     const response = JSON.parse(xhr.responseText);
                     console.log('Server response:', response);
 
-                    insertAtCursor(response.markdownText);
+                    if (typeof file.placeUpload === 'function') {
+                        // The caller decides where the embed goes (smart paste puts
+                        // it beside its description); it gets a setter for this row's text.
+                        file.placeUpload(response, (msg) => { statusText.textContent = msg; });
+                    } else {
+                        insertAtCursor(response.markdownText);
+                    }
 
                 } catch (e) {
                     console.log('Raw response:', xhr.responseText);
                 }
             } else {
-                statusText.textContent = ` ✗ Upload failed (${xhr.status}) `;
+                let reason = '';
+                try { reason = JSON.parse(xhr.responseText).error || ''; } catch (e) { /* non-JSON body */ }
+                statusText.textContent = ` ✗ Upload failed (${xhr.status})${reason ? ': ' + reason : ''} `;
                 uploadItem.classList.add('error');
+                if (typeof file.onUploadFailed === 'function') {
+                    file.onUploadFailed(`Upload failed (${xhr.status})${reason ? ': ' + reason : ''}`);
+                }
             }
 
             resolve();
@@ -198,6 +211,7 @@ function uploadFile(uploadId, file) {
             uploadItem.classList.remove('uploading');
             statusText.textContent =  ' ✗ Upload failed - Network error ';
             uploadItem.classList.add('error');
+            if (typeof file.onUploadFailed === 'function') file.onUploadFailed('Upload failed - network error');
             resolve();
         });
 

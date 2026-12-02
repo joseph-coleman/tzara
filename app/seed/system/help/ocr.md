@@ -112,6 +112,10 @@ PDFs and images need a vision model, one that can read images, served by the sam
 
 To try a different model without editing `.env`, pick one under **Switch OCR Model** on the [Models](/manage/models) page.  That list shows only models that report being able to read images.  The switch applies to conversions started afterward and lasts until the server restarts; each page's `ConvertedWith` records which model actually wrote it.
 
+## Pasted Images While Editing
+
+Images you paste while editing are described by the same OCR model.  See [Pasting](basics.md#pasting).  Without one the image is still saved, just with no description.
+
 ## Experimentation
 
 A lot of the design choices, such as using a vision model, were from testing the document to markdown conversion process with the types of documents readily available.  The source documents were math heavy, so special attention was paid to faithfully converting math papers and handwritten math notes.  And while on the topic of handwritten notes, your success will vary depending on your writing legibility.  So, please experiment with different models.

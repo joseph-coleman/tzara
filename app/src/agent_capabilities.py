@@ -47,6 +47,8 @@ import json
 import logging
 import os
 import re
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import psycopg2.extras
 
@@ -54,7 +56,9 @@ from config import (
     AGENT_LEDGER_MAX_ITEMS,
     AGENT_LEDGER_RECALL_ROWS,
     AGENT_OUTPUT_DIR,
+    CHARS_PER_TOKEN,
 )
+from src.agent_runner import TRUNCATION_MARKER
 from src.arg_coercion import arg_as_str, arg_as_int, arg_as_float, arg_as_list
 
 logger = logging.getLogger("agent_capabilities")
@@ -314,49 +318,259 @@ def list_documents(vault_id: str, path_prefix: str = "", tag: str = "",
     return _rows_to_listing(rows, total, limit)
 
 
-# read_document truncation-window bounds. Single-sourced here into BOTH the
-# function default and the tool schema (default/minimum/maximum) below, so the
-# model is told the same numbers the code enforces. The MAX is a deliberate
-# context-cost ceiling for small models - an explicit "read the whole page"
-# escape hatch, not a hard document limit; head+tail windowing means a page's
-# footer survives below it regardless of size.
+# Read windows. The SYSTEM sizes every read from the model's context
+# (read_window_chars) - a model given the knob chose 2000-char reads with 119k
+# tokens free and then rewrote pages from the fragments. DEFAULT is the window
+# outside an agent/editor run (kernel API, tests); MIN/MAX clamp the scaled
+# window, and MAX also bounds which pages propose_edit will replace whole.
 READ_DOC_DEFAULT_CHARS = 8000
-READ_DOC_MIN_CHARS = 200
+READ_DOC_MIN_CHARS = 2000
 READ_DOC_MAX_CHARS = 20000
+# Per-read share of the context: background runs don't compact, so every read
+# stays in the history for the rest of the run.
+READ_WINDOW_CONTEXT_DIVISOR = 16
+
+# Opens the header of a partial view. Notes about a partial view sit OUTSIDE the
+# page text - this header before it, a TRUNCATION_MARKER footer after it - so a
+# model never meets tool commentary in the middle of a document.
+PARTIAL_VIEW_MARKER = "[PARTIAL VIEW"
 
 
-def window_text(text: str, max_chars: int = READ_DOC_DEFAULT_CHARS,
-                offset: int | None = None) -> str:
-    """`text` cut to `max_chars`. Without `offset`, keeps BOTH ends - see
-    read_document - and names the offset that reads the elided middle; with it,
-    returns that page plus a note naming the next offset."""
-    if offset is not None:
-        from src.agent_runner import window_tool_text
-        return window_tool_text(text, max_chars, offset, pageable=True)
-    if len(text) <= max_chars:
-        return text
-    head = max_chars * 2 // 3          # bias to the top, but guarantee a tail slice
-    tail = max_chars - head
-    return (text[:head]
-            + f"\n\n…[elided characters {head}-{len(text) - tail} of {len(text)} from "
-              f"the MIDDLE; read them by calling again with offset={head}]…\n\n"
-            + text[-tail:])
+def read_window_chars(context_length: int | None) -> int:
+    """The read window for a model with this context length (chars)."""
+    if not context_length:
+        return READ_DOC_DEFAULT_CHARS
+    scaled = int(context_length * CHARS_PER_TOKEN / READ_WINDOW_CONTEXT_DIVISOR)
+    return max(READ_DOC_MIN_CHARS, min(READ_DOC_MAX_CHARS, scaled))
 
 
-def read_document(vault_id: str, doc_id: str,
-                  max_chars: int = READ_DOC_DEFAULT_CHARS,
-                  offset: int | None = None) -> str:
-    """Read a document's raw markdown (truncated). Reads THROUGH the run's
-    staged overlay (write_gate) so the agent sees its own pending proposals.
+@dataclass
+class ReadContext:
+    """One run's read state: the window every read uses, and what the run has
+    been shown of each page - `(vault_id, rel) -> {"hash", "ranges"}`, against the
+    version it was shown - which is what propose_edit checks before replacing a
+    page whole.
 
-    Truncation keeps BOTH ends (head + tail) and elides the middle: a log or
-    report page carries its freshest, highest-signal state at the BOTTOM (an
-    agent's "Next run" note, the latest appended section), which head-only
-    truncation would silently drop. The elision marker is loud and states the
-    total size and the offset that pages through the elided part; `offset`
-    reads any page of the document, so no part of it is unreachable. Also
-    usable: a larger max_chars, or
-    get_outline."""
+    `last_read` is the newest read's receipt, kept so a cut the loop makes after
+    the tool returned (note_result_cut) can take back what did not reach the
+    model."""
+    window: int
+    seen: dict = field(default_factory=dict)
+    last_read: dict | None = None
+
+
+# Set per run by the caller that owns the loop (background agents, editors); the
+# same idiom as write_gate._run_ctx. asyncio.to_thread copies the context, so the
+# sync capabilities see this object and update its `seen` in place.
+_read_ctx: ContextVar[ReadContext | None] = ContextVar("agent_read_ctx", default=None)
+
+
+def set_read_context(window: int):
+    return _read_ctx.set(ReadContext(window=int(window)))
+
+
+def reset_read_context(token) -> None:
+    _read_ctx.reset(token)
+
+
+def current_read_window() -> int:
+    ctx = _read_ctx.get()
+    return ctx.window if ctx is not None else READ_DOC_DEFAULT_CHARS
+
+
+def _merge_ranges(ranges: list) -> list:
+    out: list = []
+    for start, end in sorted(ranges):
+        if out and start <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
+    return out
+
+
+def _note_seen(vault_id: str, rel: str, text: str, start: int, end: int) -> None:
+    """Record that this run was shown `text[start:end]` of a page."""
+    ctx = _read_ctx.get()
+    if ctx is None or end <= start:
+        return
+    from src.write_gate import _content_hash
+    digest = _content_hash(text)
+    entry = ctx.seen.get((vault_id, rel))
+    if entry is None or entry["hash"] != digest:
+        entry = ctx.seen[(vault_id, rel)] = {"hash": digest, "ranges": []}
+    entry["ranges"] = _merge_ranges(entry["ranges"] + [[start, end]])
+
+
+def _content_lead(result: str, shown: int) -> int:
+    """Where the page text starts in a window_document result: 0 when unframed,
+    else after the PARTIAL VIEW header (the footer follows the text)."""
+    if len(result) == shown:
+        return 0
+    return max(0, result.rfind(f"\n\n{TRUNCATION_MARKER}") - shown)
+
+
+def _note_read(vault_id: str, rel: str, text: str, result: str,
+               lo: int, hi: int, shown: int) -> None:
+    """Record a read tool's result: `text[lo:hi]` seen, its last `shown` chars
+    delivered as the page text inside `result`. Keeps a receipt for
+    note_result_cut."""
+    ctx = _read_ctx.get()
+    if ctx is None or hi <= lo:
+        return
+    key = (vault_id, rel)
+    before = ctx.seen.get(key)
+    ctx.last_read = {
+        "key": key, "text": text, "result": result, "lo": lo, "hi": hi,
+        "shown": shown, "lead": _content_lead(result, shown),
+        "before": None if before is None else
+        {"hash": before["hash"], "ranges": [list(r) for r in before["ranges"]]}}
+    _note_seen(vault_id, rel, text, lo, hi)
+
+
+def note_result_cut(tool: str, full: str, delivered: str) -> None:
+    """The loop cut a tool result after the tool returned (agent_runner's size
+    and context-room backstops). If it was a read, undo what that read recorded
+    and count only the page text that reached the model."""
+    ctx = _read_ctx.get()
+    if (tool not in ("read_document", "read_section") or ctx is None
+            or ctx.last_read is None or ctx.last_read["result"] != full):
+        return
+    receipt, ctx.last_read = ctx.last_read, None
+    kept = next((i for i, (a, b) in enumerate(zip(full, delivered)) if a != b),
+                min(len(full), len(delivered)))
+    got = min(receipt["shown"], max(0, kept - receipt["lead"]))
+    if got == receipt["shown"]:
+        return                      # only the footer was cut
+    if receipt["before"] is None:
+        ctx.seen.pop(receipt["key"], None)
+    else:
+        ctx.seen[receipt["key"]] = receipt["before"]
+    if got:
+        vault_id, rel = receipt["key"]
+        _note_seen(vault_id, rel, receipt["text"], receipt["lo"],
+                   receipt["hi"] - (receipt["shown"] - got))
+
+
+def _note_written(vault_id: str, rel: str, text: str, whole: bool) -> None:
+    """After this run's own write: a page it had seen whole (or created) stays seen
+    whole; otherwise offsets have moved and nothing of the new text counts as seen."""
+    ctx = _read_ctx.get()
+    if ctx is None:
+        return
+    from src.write_gate import _content_hash
+    ctx.seen[(vault_id, rel)] = {"hash": _content_hash(text),
+                                 "ranges": [[0, len(text)]] if whole and text else []}
+
+
+def _unseen(vault_id: str, rel: str, text: str) -> list | None:
+    """Ranges of `text` this run has not been shown; None outside a read context."""
+    ctx = _read_ctx.get()
+    if ctx is None:
+        return None
+    from src.write_gate import _content_hash
+    entry = ctx.seen.get((vault_id, rel))
+    if entry is None or entry["hash"] != _content_hash(text):
+        return [(0, len(text))] if text else []
+    gaps, cursor = [], 0
+    for start, end in entry["ranges"]:
+        if start > cursor:
+            gaps.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        gaps.append((cursor, len(text)))
+    return gaps
+
+
+def _blocks(text: str) -> list[tuple[int, int, str]]:
+    """The page cut flat at every heading: (start, end, label). The first block is
+    everything above the first heading, frontmatter included. md_sections decides
+    what a heading is, so `#` lines inside fences never split a block."""
+    from src import md_sections
+    sections = md_sections.parse_sections(text)
+    starts = {}
+    for s in sections:
+        if s["level"] > 0:
+            indent = "  " * (s["level"] - 1)
+            starts[md_sections.section_start(text, s)] = f"[{s['index']}] {indent}{s['heading']}"
+    top = next((s for s in sections if s["level"] == 0), None)
+    top_label = (f"[{top['index']}] (content before first heading)" if top
+                 else "(frontmatter)")
+    bounds = sorted({0, len(text), *starts})
+    return [(a, b, starts.get(a, top_label)) for a, b in zip(bounds, bounds[1:])]
+
+
+def window_document(text: str, window: int, offset: int | None = None,
+                    label: str = "", tool: str | None = "read_document") -> tuple[str, int, int]:
+    """(result, start, end): `text` whole when it fits, else a partial view of whole
+    blocks (see _blocks) starting at `offset`.
+
+    A partial view is framed OUTSIDE the content: a header listing every block as
+    shown / not shown, then `text[start:end]` exactly, then a TRUNCATION_MARKER
+    footer naming the offset that continues. A block bigger than the window is
+    cut at a line end. Continuation offsets are always block or line starts, so
+    paging rebuilds the text byte for byte. `tool=None` is for a reader with no
+    read tools: the frame says the rest is unavailable instead of how to get it."""
+    n = len(text)
+    start = 0
+    if offset:
+        start = max(0, int(offset))
+        if start >= n:
+            return (f"(offset {start} is past the end; the text has {n} characters)",
+                    0, 0)
+        start = text.rfind("\n", 0, start) + 1      # never start mid-line
+    if start == 0 and n <= window:
+        return text, 0, n
+
+    blocks = _blocks(text)
+    what = label or "this text"
+
+    def header(end: int) -> str:
+        rows = []
+        for a, b, name in blocks:
+            if a >= start and b <= end:
+                status, size = "shown    ", ""
+            elif b <= start or a >= end:
+                status, size = "not shown", f" ({b - a:,} chars)"
+            else:
+                status = "partly   "
+                size = f" ({max(0, min(b, end) - max(a, start)):,} of {b - a:,} chars shown)"
+            rows.append(f"  {status}  {name}{size}")
+        if tool:
+            more = (f"continue in order with {tool}(offset={end})" if end < n
+                    else "this view reaches the end")
+            how = (f"Read a missing section with read_section, or {more}. "
+                   "Do not rewrite this page from this view.")
+        else:
+            how = ("The parts not shown are not available to you; say so when a "
+                   "question needs them.")
+        return (f"{PARTIAL_VIEW_MARKER} of {what} ({n:,} chars). This view holds only "
+                f"the parts marked \"shown\"; the others are NOT in it.\n"
+                + "\n".join(rows) + f"\n{how}]\n\n")
+
+    budget = max(window - len(header(n)) - 200, window // 2)
+    end = start
+    for a, b, _ in blocks:
+        if b <= start:
+            continue
+        if b - start > budget:
+            break
+        end = b
+    if end == start:        # the next block alone overflows: cut at a line end
+        cut = text.rfind("\n", start, start + budget)
+        end = cut + 1 if cut > start else min(n, start + budget)
+
+    hidden = sum(1 for a, b, _ in blocks if not (a >= start and b <= end))
+    footer = (f"\n\n{TRUNCATION_MARKER}: end of partial view - characters {start}-{end} "
+              f"of {n}; {hidden} part(s) not shown, listed above.")
+    footer += f" Continue with offset={end}.]" if end < n and tool else "]"
+    return header(end) + text[start:end] + footer, start, end
+
+
+def read_document(vault_id: str, doc_id: str, offset: int | None = None) -> str:
+    """Read a document's raw markdown, through the run's staged overlay
+    (write_gate) so the agent sees its own pending proposals. A page longer than
+    the run's read window comes back as a partial view (window_document); `offset`
+    continues it, so no part of a page is unreachable."""
     from src import write_gate
     try:
         safe = _doc_id(doc_id)
@@ -365,7 +579,10 @@ def read_document(vault_id: str, doc_id: str,
         return f"(failed to read '{doc_id}': {e})"
     if text is None:
         return f"(document '{doc_id}' not found on disk)"
-    return window_text(text, max_chars, offset)
+    result, start, end = window_document(text, current_read_window(), offset,
+                                         label=f"'{safe}'")
+    _note_read(vault_id, safe, text, result, start, end, end - start)
+    return result
 
 
 def get_outline(vault_id: str, doc_id: str) -> str:
@@ -398,14 +615,26 @@ def section_text(vault_id: str, doc_id: str, section_heading: str,
 
 def read_section(vault_id: str, doc_id: str, section_heading: str,
                  section_index: int | None = None,
-                 max_chars: int = READ_DOC_DEFAULT_CHARS,
                  offset: int | None = None) -> str:
-    """One section's body, windowed like read_document (pageable by offset)."""
-    try:
-        body = section_text(vault_id, doc_id, section_heading, section_index)
-    except ValueError as e:
-        return f"read_section: {e}"
-    return window_text(body, max_chars, offset)
+    """One section's body, windowed like read_document (offsets within the
+    section). Counts toward the page's seen text, heading line included."""
+    from src import md_sections
+    rel = _doc_id(doc_id)
+    content, sections = _sections_for(vault_id, rel)
+    if content is None:
+        return f"read_section: not found: {doc_id}"
+    section, err = _resolve_section(sections, section_heading, section_index)
+    if err:
+        return f"read_section: {err}"
+    body = md_sections.section_body(content, section)
+    result, start, end = window_document(
+        body, current_read_window(), offset,
+        label=f"section '{section['heading']}' of '{rel}'", tool="read_section")
+    if end > start:
+        base = section["content_start"]
+        lo = md_sections.section_start(content, section) if start == 0 else base + start
+        _note_read(vault_id, rel, content, result, lo, base + end, end - start)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +645,29 @@ def _stage(vault_id: str, rel: str, new_content: str, note: str) -> str:
     # gated_write: stages in propose mode, applies-with-checkpoint in act mode
     # (the mode rides the run context, set from the blessed agent file).
     from src import write_gate
-    return write_gate.gated_write(vault_id, rel, new_content, note=note)
+    current = write_gate.read_through(vault_id, rel)
+    # A write that ADDS a read tool's note copied text out of a partial view.
+    # Counting, not mere presence, so a page that legitimately quotes the
+    # marker (help pages, run logs) can still be edited.
+    for marker in (PARTIAL_VIEW_MARKER, TRUNCATION_MARKER):
+        if new_content.count(marker) > (current or "").count(marker):
+            return (f"refused - the new text contains the read tool's '{marker}...' "
+                    "note, which is not part of the page. Remove it, and read any part "
+                    "you have not seen before changing it.")
+    whole_before = current is None or not _unseen(vault_id, rel, current)
+    result = write_gate.gated_write(vault_id, rel, new_content, note=note)
+    if (_read_ctx.get() is not None
+            and write_gate.read_through(vault_id, rel) == new_content):
+        _note_written(vault_id, rel, new_content, whole_before)
+    return result
+
+
+def _unseen_summary(text: str, gaps: list) -> str:
+    """The blocks a gap touches, e.g. `[3] ## Key Locations, [5] ## GM Hook`."""
+    names = [name for a, b, name in _blocks(text)
+             if any(a < g_end and g_start < b for g_start, g_end in gaps)]
+    shown = ", ".join(re.sub(r"\]\s+", "] ", n, count=1) for n in names[:12])
+    return shown + (f", and {len(names) - 12} more" if len(names) > 12 else "")
 
 
 def propose_create(vault_id: str, doc_id: str, content: str, note: str = "") -> str:
@@ -438,13 +689,23 @@ def propose_edit(vault_id: str, doc_id: str, new_content: str, note: str = "") -
     current = write_gate.read_through(vault_id, rel)
     if current is None:
         return f"propose_edit: '{rel}' not found - use propose_create for new pages."
-    # A page larger than one read window cannot have been seen whole in a single
-    # read, and regenerating it whole is bounded by the reply length - the shape of
-    # an edit that silently drops the unseen tail. Route to targeted edits instead.
+    # Regenerating a large page whole is bounded by the reply length - the shape
+    # of an edit that silently drops the tail. Route to targeted edits instead.
     if len(current) > READ_DOC_MAX_CHARS:
         return (f"propose_edit: '{rel}' is {len(current)} characters, larger than one "
                 f"read window ({READ_DOC_MAX_CHARS}); replacing it whole risks dropping "
                 f"text. Use propose_section_edit or propose_replace_text instead.")
+    # Read-before-write: a whole-page replacement written from a partial view
+    # deletes what the model never saw. Enforced here, not asked for in a prompt.
+    gaps = _unseen(vault_id, rel, current)
+    if gaps:
+        seen = len(current) - sum(b - a for a, b in gaps)
+        return (f"propose_edit: refused - in this run you have read {seen:,} of "
+                f"{len(current):,} characters of '{rel}' as it is now; not read: "
+                f"{_unseen_summary(current, gaps)}. Replacing the page whole would drop "
+                "what you have not read. Change only the part you mean to with a "
+                "section or passage tool, or read the rest first (read_section or "
+                "read_document) and try again.")
     body = new_content.rstrip() + "\n"
     result = _stage(vault_id, rel, body, note or f"edit {rel}")
     return f"propose_edit: {result}"
@@ -854,7 +1115,7 @@ async def forget(vault_id: str, ledger: str) -> str:
 
 
 # Recall window bounds, single-sourced into BOTH the function default and the
-# tool schema below (the READ_DOC_* pattern), so the model is told the numbers
+# tool schema below (the list_documents pattern), so the model is told the numbers
 # the code enforces. The ceiling is the storage cap - asking for more rows than
 # a ledger can hold is meaningless.
 RECALL_DEFAULT_ROWS = AGENT_LEDGER_RECALL_ROWS
@@ -894,6 +1155,25 @@ LEDGER_TOOL_NAMES = {"remember", "forget", "recall"}
 def uses_ledgers(memory: bool, tool_names) -> bool:
     """Whether the ledgers page should be injected for this owner."""
     return bool(memory) or bool(LEDGER_TOOL_NAMES & set(tool_names or ()))
+
+
+def implied_capabilities(granted, memory: bool) -> list[str]:
+    """Tools that come with a grant without being named in it. Each one is a tool
+    the model is TOLD to call by another tool's output, and a tool it was never
+    granted is a dead end:
+    - `recall` wherever ledgers are in play: it reads the owner's OWN ledgers,
+      and the injected view may have had to elide rows;
+    - `read_section` with `read_document`: a partial view tells the model to
+      read the sections it does not show.
+    Resolved where the tool list is built, so the prompt's tool list and the
+    native schemas agree."""
+    names = set(granted or ())
+    out = []
+    if "recall" not in names and uses_ledgers(memory, names):
+        out.append("recall")
+    if "read_document" in names and "read_section" not in names:
+        out.append("read_section")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -944,15 +1224,13 @@ GENERIC_TOOL_DEFINITIONS = [
     }},
     {"type": "function", "function": {
         "name": "read_document",
-        "description": "Read a document's markdown content (truncated) to inspect it before acting on it.",
+        "description": ("Read a document's markdown to inspect it before acting on it. A page "
+                        "too long for one read comes back as a PARTIAL VIEW: whole sections, "
+                        "headed by a list of every section marked shown or not shown."),
         "parameters": {"type": "object", "properties": {
             "doc_id": {"type": "string", "description": "The document path (doc_id) to read."},
-            "max_chars": {"type": "integer",
-                          "description": "Size of the read window; larger pages keep head+tail and elide the middle.",
-                          "default": READ_DOC_DEFAULT_CHARS,
-                          "minimum": READ_DOC_MIN_CHARS, "maximum": READ_DOC_MAX_CHARS},
             "offset": {"type": "integer", "minimum": 0,
-                       "description": "Character offset to read from, for paging through a long document; the elision note gives the value."},
+                       "description": "Where to continue a partial view; the view names the value."},
         }, "required": ["doc_id"]},
     }},
     {"type": "function", "function": {
@@ -969,12 +1247,8 @@ GENERIC_TOOL_DEFINITIONS = [
             "doc_id": {"type": "string", "description": "The document path (doc_id)."},
             "section_heading": {"type": "string", "description": "Heading of the section to read, e.g. 'Overview'. Use '(top)' for the text above the first heading."},
             "section_index": {"type": "integer", "description": "Outline index from get_outline, to disambiguate when several sections share a heading."},
-            "max_chars": {"type": "integer",
-                          "description": "Size of the read window.",
-                          "default": READ_DOC_DEFAULT_CHARS,
-                          "minimum": READ_DOC_MIN_CHARS, "maximum": READ_DOC_MAX_CHARS},
             "offset": {"type": "integer", "minimum": 0,
-                       "description": "Character offset within the section, for paging; a truncation note gives the value."},
+                       "description": "Where to continue a partial view of a long section; the view names the value."},
         }, "required": ["doc_id", "section_heading"]},
     }},
     {"type": "function", "function": {
@@ -1000,7 +1274,10 @@ GENERIC_TOOL_DEFINITIONS = [
     }},
     {"type": "function", "function": {
         "name": "propose_edit",
-        "description": "Propose replacing an existing page's full content. " + _PROPOSAL_NOTE,
+        "description": ("Propose replacing an existing page's full content. Only for a page "
+                        "you have read in full in this run - otherwise it is refused; to "
+                        "change part of a page, use a section or passage tool. "
+                        + _PROPOSAL_NOTE),
         "parameters": {"type": "object", "properties": {
             "doc_id": {"type": "string", "description": "The page to edit."},
             "new_content": {"type": "string", "description": "The complete replacement markdown."},

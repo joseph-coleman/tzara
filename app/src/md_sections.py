@@ -529,6 +529,24 @@ def section_start(document: str, section: dict) -> int:
     return section['content_start'] - (len(section['heading']) + 1)
 
 
+def nest_headings(text: str, parent_level: int) -> str:
+    """`text` with its headings pushed down so the shallowest sits at
+    `parent_level + 1`, relative depths kept (capped at 6) - for placing a
+    document under a heading of `parent_level` without its own headings
+    reading as siblings of that one."""
+    heads = [s for s in parse_sections(text) if s['level'] > 0]
+    if not heads:
+        return text
+    shift = parent_level + 1 - min(s['level'] for s in heads)
+    if shift <= 0:
+        return text
+    out = text
+    for s in reversed(heads):       # back to front: earlier offsets stay valid
+        at = text.rfind('\n', 0, s['content_start'] - 1) + 1
+        out = out[:at] + '#' * min(6, s['level'] + shift) + out[at + s['level']:]
+    return out
+
+
 def section_at(document: str, offset: int) -> dict | None:
     """The innermost section containing `offset`, its heading line included - a
     caret on `## Overview` is in the Overview section, and one inside a `###`

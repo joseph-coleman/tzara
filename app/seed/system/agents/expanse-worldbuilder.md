@@ -5,13 +5,13 @@ vaults: expanse
 capabilities: list_documents, list_broken_links, list_thin_pages, search_wiki, find_related, read_document, get_outline, propose_create, propose_append, propose_edit, propose_section_edit, propose_section_insert, apply_wikilink, remember, forget
 output: Worldbuilder Log.md
 max_iterations: 30
-schedule: every 240 minutes
+#schedule: every day at 4 AM
 mode: act
 index_output: true
-log: true
+log: verbose
 memory: true
 Tags: expanse, worldbuilding, tabletop-rpg, wiki, campaign, automation, knowledge-management
-Summary: The Expanse Worldbuilder autonomously expands a tabletop RPG campaign wiki by creating at most two new pages and expanding one existing stub each run, following a prioritized workflow that first establishes hub pages, then adds detail while using specific tools for edits and interlinking sparingly. All actions are recorded in fixed ledgers and a concise markdown log, and a brief memory note guides the next session.
+Summary: This is a complex agent demo that really stretches the limit of any local AI model.  I personally say go as big as possible, gpt-oss-120b on a Strix Halo would be great.  This agent is also specific to a vault named "expanse", so it won't run otherwise, so adjust as needed.  This agent also has verbose logging turned on which is usefull for understanding what the model is thinking and what you may need to adjust to steer it in a specific direction.  You can always edit the memory and ledger files directly to alter behavior.
 GenerateMetadata: false
 ---
 

@@ -153,6 +153,9 @@ document.addEventListener('DOMContentLoaded', () => {
         showGrid: 'off',
         snapToGrid: false,
         nodeAlignment: false,
+        // autoSides re-picks fromSide/toSide per node shape on every move;
+        // 'slide' spreads attach points along the side (render-only).
+        edgeAttachment: { autoSides: true, anchor: 'slide' },
         backgroundColor: 'var(--bg-color)',
         resolveFile: (path) => '/raw/' + VAULT + '/' + String(path || '').replace(/^\/+/, ''),
         convertMarkdown: async (md) => {
@@ -171,6 +174,11 @@ document.addEventListener('DOMContentLoaded', () => {
         borderRadius: '8px',
         fontFamily: 'Helvetica, Arial, system-ui, "Segoe UI", Roboto, sans-serif',
     });
+
+    // autoSides doesn't act on load, and graph_canvas._edge_sides picks both
+    // ends on one axis by a 45-degree split. Re-pick once so the initial render
+    // matches what a drag produces.
+    canvas.layout.pickEdgeSides();
 
     // ---- Relax grid-seeded components --------------------------------------
     // A component past networkx's in-process ceiling can't be laid out on the

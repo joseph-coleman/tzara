@@ -50,6 +50,8 @@ CHECKPOINT_PREFIX = "[Summary of earlier conversation]"
 def estimate_message_tokens(msg: dict) -> int:
     """Estimate token count for a single message dict."""
     content_chars = len(msg.get("content", ""))
+    # Reasoning sent back on an in-loop tool-call turn (stripped when the loop ends)
+    content_chars += len(msg.get("thinking") or "")
     # Tool calls add overhead (function name + serialized arguments)
     for tc in msg.get("tool_calls", []):
         func = tc.get("function", {})
@@ -67,9 +69,9 @@ def message_char_count(msg: dict) -> int:
     """Character length of a single message, including tool-call overhead.
 
     Mirrors estimate_message_tokens so the char and token figures stay
-    consistent: content plus serialized tool-call names/arguments.
+    consistent: content, in-loop reasoning, plus serialized tool-call names/arguments.
     """
-    chars = len(msg.get("content", ""))
+    chars = len(msg.get("content", "")) + len(msg.get("thinking") or "")
     for tc in msg.get("tool_calls", []):
         func = tc.get("function", {})
         chars += len(func.get("name", ""))

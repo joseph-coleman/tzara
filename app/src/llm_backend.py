@@ -138,7 +138,8 @@ def begin_cold_session() -> None:
     _cold_start.set(True)
 
 
-def _to_openai_messages(messages: list[dict], system: str | None) -> list[dict]:
+def _to_openai_messages(messages: list[dict], system: str | None,
+                        reasoning_field: str = "reasoning_content") -> list[dict]:
     """Translate Tzara's Ollama-shaped message history into OpenAI /v1 shape.
 
     The load-bearing difference is the tool round-trip. The agent loop appends
@@ -154,8 +155,10 @@ def _to_openai_messages(messages: list[dict], system: str | None) -> list[dict]:
     need to be consistent WITHIN one request payload (verified: an arbitrary id
     string round-trips), so nothing has to persist across turns.
 
-    Any `thinking`/`reasoning` field on historical assistant messages is dropped
-    (reasoning is a display channel, not part of the model-facing transcript).
+    An assistant tool-call message's `thinking` is sent back under `reasoning_field`:
+    gpt-oss (harmony) expects its analysis from earlier tool calls in the same turn,
+    and without it re-derives its plan every step. The agent loop strips `thinking`
+    when the turn ends, so finished turns never carry it.
     """
     out: list[dict] = []
     if system:
@@ -183,11 +186,14 @@ def _to_openai_messages(messages: list[dict], system: str | None) -> list[dict]:
                 })
                 pending.append((cid, name))
             content = m.get("content")
-            out.append({
+            oai_msg = {
                 "role": "assistant",
                 "content": content if content else None,
                 "tool_calls": oai_calls,
-            })
+            }
+            if m.get("thinking"):
+                oai_msg[reasoning_field] = m["thinking"]
+            out.append(oai_msg)
 
         elif role == "tool":
             name = m.get("tool_name") or m.get("name") or ""
@@ -273,6 +279,12 @@ class _OpenAIChatMixin:
     # `cache_prompt` is a llama.cpp SERVER parameter, not a model one - servers
     # that do not implement it ignore the field.
     no_prompt_cache: bool = False
+    # The field this server streams reasoning on, learned from the stream and used
+    # to send it back: each server reads only its own name (verified: Ollama /v1
+    # ignores `reasoning_content`, llama.cpp/Lemonade reads it). Reasoning can only
+    # be sent back after this backend streamed some, so the default is never used
+    # blind.
+    _reasoning_field: str = "reasoning_content"
 
     def _init_v1(self, base_url: str):
         self._v1_base = base_url.rstrip("/")
@@ -282,7 +294,7 @@ class _OpenAIChatMixin:
                  no_cache=False):
         body = {
             "model": _v1_model_name(model or self.model),  # type: ignore[attr-defined]
-            "messages": _to_openai_messages(messages, system),
+            "messages": _to_openai_messages(messages, system, self._reasoning_field),
             "stream": stream,
         }
         if stream:
@@ -313,12 +325,15 @@ class _OpenAIChatMixin:
         """Stream a tool-enabled turn. Yields ChatStreamChunk; the final chunk
         (done=True) carries any tool_calls in Ollama shape. `think` is accepted
         for signature parity but is a no-op on /v1: reasoning arrives on a
-        separate channel and is dropped, so it never interleaves with content or
-        tool calls (the very failure `think=False` guarded against natively)."""
+        separate channel, so it never interleaves with content or tool calls (the
+        very failure `think=False` guarded against natively). Each piece is yielded
+        as `reasoning_delta` as it arrives, and the whole is returned on the final
+        chunk as `reasoning`."""
         self.touch()  # type: ignore[attr-defined]
         body = self._v1_body(messages, system, tools=tools, stream=True)
         acc: dict[int, dict] = {}
         usage: dict = {}
+        reasoning = ""
         try:
             async with self._v1_client.stream(
                 "POST", f"{self._v1_base}/chat/completions", json=body
@@ -337,6 +352,14 @@ class _OpenAIChatMixin:
                     _collect_usage(obj, usage)
                     choice = (obj.get("choices") or [{}])[0]
                     delta = choice.get("delta", {}) or {}
+                    # llama.cpp/Lemonade: reasoning_content; Ollama /v1: reasoning
+                    for key in ("reasoning_content", "reasoning"):
+                        if delta.get(key):
+                            reasoning += delta[key]
+                            self._reasoning_field = key
+                            yield ChatStreamChunk(token="", done=False, tool_calls=None,
+                                                  reasoning_delta=delta[key])
+                            break
                     content = delta.get("content")
                     if content:
                         yield ChatStreamChunk(token=content, done=False, tool_calls=None)
@@ -356,7 +379,7 @@ class _OpenAIChatMixin:
         tool_calls, err = _finalize_tool_calls(acc)
         self.last_usage = usage
         yield ChatStreamChunk(token="", done=True, tool_calls=tool_calls, error=err,
-                              **usage)
+                              reasoning=reasoning or None, **usage)
 
     async def chat_stream(
         self, messages: list[dict], system: str | None = None, model: str | None = None,
@@ -433,8 +456,12 @@ class _OpenAIChatMixin:
         given up. Passed explicitly rather than via `begin_cold_session` so a
         utility call cannot consume the token its CALLER armed for a real session
         boundary (query rewrite runs before the chat turn it belongs to)."""
+        self.last_reasoning = None
         msg = await self._chat_once([{"role": "user", "content": prompt}], None,
                                     max_tokens=max_tokens, no_cache=True)
+        # llama.cpp/Lemonade: reasoning_content; Ollama /v1: reasoning
+        self.last_reasoning = (msg.get("reasoning_content") or msg.get("reasoning")
+                               or None)
         return msg.get("content", "") or ""
 
     async def aclose(self):

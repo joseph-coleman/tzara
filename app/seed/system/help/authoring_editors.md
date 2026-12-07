@@ -185,7 +185,7 @@ A comma-separated list of internal tools to grant. Editors may grant the tools b
 | `find_related` | Pages related to a given page via links, tags, embeddings. |
 | `read_document` | Read another page's markdown. For the page being edited it returns what's on screen, unsaved changes included. |
 | `get_outline` | A page's heading outline - for the page being edited, the outline of its unsaved text. |
-| `read_section` | One section's body - for the page being edited, from its unsaved text. |
+| `read_section` | One section's body - for the page being edited, from its unsaved text. Comes with `read_document`. |
 | `remember` | Append items to one of the tool's own append-only ledgers. |
 | `forget` | Delete a ledger that has served its purpose. |
 | `recall` | Read one ledger's rows, or list the ledgers held. Granted automatically wherever ledgers are kept. |

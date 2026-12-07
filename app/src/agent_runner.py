@@ -133,9 +133,12 @@ def estimate_request_tokens(messages: list, system_prompt: str, tool_defs: list)
 
 
 def usage_event(step: int, chunk, estimated: int, context_length: int | None,
-                llm_ms: int | None = None) -> dict:
-    """Structured `usage` event: server-measured tokens vs the estimate, plus timing
-    (wall-clock always; the server's prompt/generation breakdown when reported)."""
+                llm_ms: int | None = None, *, assistant_text: str | None = None,
+                stream_retries: int = 0) -> dict:
+    """Structured `usage` event, the per-step record: server-measured tokens vs the
+    estimate, timing (wall-clock always; the server's prompt/generation breakdown
+    when reported), and what the model produced besides tool calls - its reasoning
+    and any text it streamed before deciding to call a tool (retracted from view)."""
     prompt = getattr(chunk, "prompt_tokens", None)
     return {
         "type": "usage",
@@ -149,7 +152,20 @@ def usage_event(step: int, chunk, estimated: int, context_length: int | None,
                          and prompt >= OVERFLOW_FRACTION * context_length),
         "llm_ms": llm_ms,
         "timings": getattr(chunk, "timings", None),
+        "reasoning": getattr(chunk, "reasoning", None),
+        "assistant_text": assistant_text or None,
+        "stream_retries": stream_retries,
     }
+
+
+def _result_event(result, messages: list) -> dict:
+    """Terminal event for every loop exit. Strips the turn's `thinking` first:
+    reasoning lives only while the loop that produced it runs (harmony drops a
+    turn's analysis once it ends), so callers' histories, compaction and later
+    turns never carry it."""
+    for m in messages:
+        m.pop("thinking", None)
+    return {"type": "result", "result": result}
 
 # ---------------------------------------------------------------------------
 # Stream prefix filter
@@ -273,6 +289,7 @@ async def run_agent_loop(
     max_iterations: int = MAX_AGENT_ITERATIONS,
     think: bool = True,
     log_label: str = "",
+    on_result_cut=None,                # optional (tool_name, full, delivered) -> None; a backstop cut a result after the tool ran
 ):
     """Run the iterative tool-calling loop, yielding structured event dicts.
 
@@ -280,8 +297,9 @@ async def run_agent_loop(
     event is ``{"type": "result", "result": AgentRunResult}``; the caller reads
     that to drive change-detection, approval prompts, compaction, etc.
 
-    Event types yielded: ``status``, ``token``, ``retract``, ``activity``,
-    ``result``.
+    Event types yielded: ``status``, ``token``, ``reasoning`` (live analysis-channel
+    deltas), ``retract``, ``usage`` (the per-step record, including the step's full
+    reasoning), ``activity``, ``result``.
     """
     result = AgentRunResult()
     measured = None
@@ -311,7 +329,7 @@ async def run_agent_loop(
         if cancel_check is not None and await cancel_check():
             result.cancelled = True
             result.final_text = "(Run cancelled.)"
-            yield {"type": "result", "result": result}
+            yield _result_event(result, messages)
             return
 
         # Stand aside for a person, at the same step boundary as the cancel check.
@@ -332,7 +350,7 @@ async def run_agent_loop(
                 if cancel_check is not None and await cancel_check():
                     result.cancelled = True
                     result.final_text = "(Run cancelled.)"
-                    yield {"type": "result", "result": result}
+                    yield _result_event(result, messages)
                     return
                 if not announced_pause:
                     yield {"type": "status", "text": "Pausing while you're working…"}
@@ -380,6 +398,15 @@ async def run_agent_loop(
                                 yield {"type": "token", "text": t}
                                 any_tokens_streamed = True
                             break
+                        reasoning_delta = getattr(chunk, "reasoning_delta", None)
+                        if reasoning_delta:
+                            yield {"type": "reasoning", "text": reasoning_delta,
+                                   "step": iteration + 1}
+                        # Reasoning-only chunks carry token="". Once the filter has
+                        # flushed, feed("") returns [""]: one empty token event per
+                        # reasoning delta.
+                        if not chunk.token:
+                            continue
                         for t in prefix_filter.feed(chunk.token):
                             yield {"type": "token", "text": t}
                             any_tokens_streamed = True
@@ -423,18 +450,31 @@ async def run_agent_loop(
         usage = usage_event(iteration + 1, final_chunk,
                             estimate_request_tokens(messages, system_prompt, tool_defs),
                             context_length,
-                            int((time.monotonic() - step_t0) * 1000))
+                            int((time.monotonic() - step_t0) * 1000),
+                            # Text before a structured tool call is retracted from view;
+                            # a final answer is not, so it is not repeated here.
+                            assistant_text=text_content if tool_calls else None,
+                            stream_retries=stream_attempt)
         result.last_usage = usage
         # (measured, estimated) for this request: corrects later in-turn estimates.
         measured = ((usage["prompt_tokens"], usage["estimated_tokens"])
                     if usage["prompt_tokens"] else None)
+        # llama.cpp `cache_n` = prompt tokens restored from a KV slot instead of
+        # processed. A backend that sends cache_prompt:false must always see 0;
+        # anything else means the server reused a slot it was told not to.
+        cache_n = (usage["timings"] or {}).get("cache_n")
         if usage["prompt_tokens"]:
-            logger.info("%susage step %d: prompt %s (est %d, ratio %.2f) of ctx %s, finish=%s%s",
+            logger.info("%susage step %d: prompt %s (est %d, ratio %.2f) of ctx %s, finish=%s%s%s",
                         log_label, usage["step"], usage["prompt_tokens"],
                         usage["estimated_tokens"],
                         usage["estimated_tokens"] / usage["prompt_tokens"],
                         context_length, usage["finish_reason"],
+                        f", cached={cache_n}" if cache_n is not None else "",
                         " OVERFLOW" if usage["overflow"] else "")
+        if cache_n and getattr(llm_mgr, "no_prompt_cache", False):
+            logger.warning("%sstep %d: server restored %d cached prompt tokens despite "
+                           "cache_prompt:false - possible KV slot contamination",
+                           log_label, usage["step"], cache_n)
         yield usage
 
         # Validate structured tool call names against allowed set
@@ -474,13 +514,13 @@ async def run_agent_loop(
                 logger.error("Giving up after %d stream retries: %s", stream_attempt, stream_error)
                 result.stream_error = stream_error
                 result.final_text = "(The model returned a malformed response and the run could not continue.)"
-                yield {"type": "result", "result": result}
+                yield _result_event(result, messages)
                 return
             # Model is done - text was already streamed (if prefix was clean)
             result.final_text = text_content
             if any_tokens_streamed and not prefix_filter.is_suppressed:
                 result.already_streamed = True
-            yield {"type": "result", "result": result}
+            yield _result_event(result, messages)
             return
 
         # Tool call path - retract any accidentally streamed tokens
@@ -502,6 +542,11 @@ async def run_agent_loop(
         # Append assistant message once before tool results
         assistant_msg = {"role": "assistant", "content": text_content or ""}
         assistant_msg["tool_calls"] = tc_for_history
+        # Sent back on later steps of THIS loop so the model keeps its plan; without
+        # it gpt-oss re-chose a topic and called remember again every step.
+        reasoning = getattr(final_chunk, "reasoning", None)
+        if reasoning:
+            assistant_msg["thinking"] = reasoning
         messages.append(assistant_msg)
 
         # Execute each tool call and append results
@@ -557,10 +602,15 @@ async def run_agent_loop(
             if not isinstance(tool_result, str):
                 tool_result = str(tool_result)
             # Backstop for every tool (custom tools included): the per-result cap,
-            # then whatever context room this turn has left.
-            if len(tool_result) > tool_result_limit(llm_mgr) + TOOL_NOTE_SLACK:
-                tool_result = truncate_tool_result(tool_result, llm_mgr)
-            tool_result = fit_to_context(tool_result, _room_chars(messages, measured))
+            # then whatever context room this turn has left. A tool that recorded
+            # what it returned (agent reads) is told when less reached the model.
+            delivered = tool_result
+            if len(delivered) > tool_result_limit(llm_mgr) + TOOL_NOTE_SLACK:
+                delivered = truncate_tool_result(delivered, llm_mgr)
+            delivered = fit_to_context(delivered, _room_chars(messages, measured))
+            if delivered != tool_result and on_result_cut is not None:
+                on_result_cut(func_name, tool_result, delivered)
+            tool_result = delivered
 
             # Drain any remaining status events
             while not status_queue.empty():
@@ -584,7 +634,7 @@ async def run_agent_loop(
 
         # The agent proposed an approval-gated call; pause and let the caller propose it.
         if approval_hit:
-            yield {"type": "result", "result": result}
+            yield _result_event(result, messages)
             return
 
     else:
@@ -593,4 +643,4 @@ async def run_agent_loop(
         result.reached_max_steps = True
         result.final_text = MAX_STEPS_SENTINEL
 
-    yield {"type": "result", "result": result}
+    yield _result_event(result, messages)

@@ -933,15 +933,15 @@ def _read_live_buffer(name: str, args: dict | None, content: str) -> str:
     """read_document / get_outline / read_section for the page being edited, answered from the
     unsaved buffer. Args go through the same schema and coercer as a disk read."""
     from src import md_sections
-    from src.agent_capabilities import (READ_DOC_DEFAULT_CHARS, _registry,
-                                        _validate_args, window_text)
+    from src.agent_capabilities import (_registry, _validate_args,
+                                        current_read_window, window_document)
     kwargs, errors = _validate_args(_registry()[name]["def"], args or {})
     if errors:
         return f"{name}: " + "; ".join(errors)
     if name == "get_outline":
         return (md_sections.build_outline(md_sections.parse_sections(content))
                 or "(document has no headings)")
-    max_chars = kwargs.get("max_chars", READ_DOC_DEFAULT_CHARS)
+    label = "the page being edited"
     if name == "read_section":
         from src.agent_capabilities import _resolve_section
         section, err = _resolve_section(md_sections.parse_sections(content),
@@ -950,8 +950,10 @@ def _read_live_buffer(name: str, args: dict | None, content: str) -> str:
         if err:
             return f"read_section: {err}"
         content = md_sections.section_body(content, section)
-    return ("(This is the page being edited - its current, unsaved text.)\n\n"
-            + window_text(content, max_chars, kwargs.get("offset")))
+        label = f"section '{section['heading']}' of the page being edited"
+    shown, _, _ = window_document(content, current_read_window(), kwargs.get("offset"),
+                                  label=label, tool=name)
+    return "(This is the page being edited - its current, unsaved text.)\n\n" + shown
 
 # A model told to "output only the text" often still wraps the whole reply in a
 # bare ``` fence (quoting habit). Inserted literally that corrupts the document,
@@ -2248,18 +2250,16 @@ async def _run_editor_tool(llm_mgr, slug: str, actx: "AssistContext"):
     from src.agent_capabilities import build_capability_map
     from src.agent_runner import AgentRunResult, run_agent_loop
     from src.background_agents import _build_tools_text, _narrate_tool_call
-    from src.agent_capabilities import uses_ledgers
+    from src.agent_capabilities import implied_capabilities, uses_ledgers
     from src.editor_registry import EDITOR_CAPABILITIES, EDITOR_LEDGER_CAPABILITIES
 
     cap_map = build_capability_map()
     # Defense-in-depth: parse already rejects out-of-set capabilities; re-filter
     # here so a stale/hand-edited def can never smuggle a write tool into an editor.
     granted = [c for c in tool_def.capabilities if c in EDITOR_CAPABILITIES and c in cap_map]
-    # Symmetric with build_background_agent: reading your OWN ledgers is not a
-    # granted capability, and the injected view below may have had to elide rows.
-    if "recall" in cap_map and "recall" not in granted and uses_ledgers(
-            tool_def.memory, tool_def.capabilities):
-        granted.append("recall")
+    # Symmetric with build_background_agent: tools that come with a grant.
+    granted += [c for c in implied_capabilities(granted, tool_def.memory)
+                if c in EDITOR_CAPABILITIES and c in cap_map]
     tool_defs = [cap_map[c]["def"] for c in granted]
     tool_names = set(granted)
 
@@ -2307,6 +2307,13 @@ async def _run_editor_tool(llm_mgr, slug: str, actx: "AssistContext"):
     log_ctx = {"error": "", "memory_after": None,
                "ledger_during": [], "ledger_reserved": []}
 
+    from src.agent_capabilities import (read_window_chars, reset_read_context,
+                                        set_read_context)
+    try:
+        read_window = read_window_chars(await llm_mgr.get_context_length())
+    except Exception:       # noqa: BLE001 - an unknown context keeps the default window
+        read_window = read_window_chars(None)
+
     async def _execute(name, args, status_cb):
         # Custom Python tool -> the worker-brokered isolated kernel; ledger write
         # -> brokered too (owned-area writes belong to the worker, and the
@@ -2335,10 +2342,17 @@ async def _run_editor_tool(llm_mgr, slug: str, actx: "AssistContext"):
             return recall_text(read_agent_ledgers(vault, f"editors/{slug}"),
                                kwargs.get("ledger", ""),
                                kwargs.get("max_rows", RECALL_DEFAULT_ROWS))
-        if name in _BUFFER_READS and content is not None \
-                and _names_current_doc(args, actx.doc_id, vault):
-            return _read_live_buffer(name, args, content)
-        return await cap_map[name]["execute"](name, args, vault, status_cb)
+        # Read window per call, not per run: this generator streams SSE, and a
+        # ContextVar set across its yields could be reset from another context.
+        # Editors cannot write pages, so they need no per-run seen record.
+        token = set_read_context(read_window)
+        try:
+            if name in _BUFFER_READS and content is not None \
+                    and _names_current_doc(args, actx.doc_id, vault):
+                return _read_live_buffer(name, args, content)
+            return await cap_map[name]["execute"](name, args, vault, status_cb)
+        finally:
+            reset_read_context(token)
 
     # The user message is assembled BEFORE the system prompt because the output
     # guard depends on it: a model shown surrounding text has to be told not to

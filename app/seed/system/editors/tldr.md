@@ -1,10 +1,9 @@
 ---
 type: editor
 label: TL;DR
-description: Put a two-sentence summary of the document at the very top.
+description: Put a two-sentence summary the very top.
 scope: document
 operation: prepend
-Tags: prompt, summarization
 Title: TL;DR
 GenerateMetadata: false
 Summary: Too long, didn't read.

@@ -226,6 +226,12 @@ Accepts truthy strings: `1`, `true`, or `yes`.
 log: true
 ```
 
+Set `log: verbose` to also append a **Transcript** section: the system prompt, the kickoff message, one collapsed callout per step with the model's reasoning and every tool call's exact arguments and result, then the calls made after the run (the report, memory note and ledger updates) with their instructions, reasoning and output. Use it when the Activity list shows *what* the agent did but not *why* - for example, to see whether it re-read a page because the first read was truncated. A run with a few dozen tool calls adds roughly 100-150 KB to the log page, and log pages are committed to the vault's git history, so set it back to `true` once you have your answer.
+
+```yaml
+log: verbose
+```
+
 ### `memory`
 
 *default `false`*
@@ -412,9 +418,9 @@ These are the internal tool names you may list in `capabilities:`. All are vault
 | `search_wiki` | Hybrid semantic + full-text search across the vault. | `query` (required), `top_k` (1–25, def 8) |
 | `find_related` | Pages related to one page via links, tags, embeddings. | `doc_id` (required), `top_k` (def 10) |
 | `list_documents` | List pages, optionally filtered by folder and/or tag. | `path_prefix`, `tag`, `limit` (1–2000, def 500), `after` |
-| `read_document` | Read a page's markdown (reads *through* the run's staged overlay). A page longer than `max_chars` shows its start and end, and the note names the `offset` that reads the middle. | `doc_id` (required), `max_chars` (200–20000, def 8000), `offset` |
+| `read_document` | Read a page's markdown (reads *through* the run's staged overlay). Tzara sizes each read from the model's context window, up to 20000 characters. A longer page comes back as a partial view: whole sections, headed by a list of every section marked shown or not shown, and the `offset` that continues. | `doc_id` (required), `offset` |
 | `get_outline` | A page's heading tree without its full text. | `doc_id` (required) |
-| `read_section` | One section's body - the way to read a long page part by part. | `doc_id`, `section_heading` (required), `section_index`, `max_chars`, `offset` |
+| `read_section` | One section's body - the way to read a long page part by part. Granted automatically with `read_document`. | `doc_id`, `section_heading` (required), `section_index`, `offset` |
 
 ### Ledgers
 
@@ -439,7 +445,7 @@ Every write funnels through the write gate: in `propose` mode it stages a shadow
 | Name | What it proposes | Key parameters |
 |------|------------------|----------------|
 | `propose_create` | A brand-new page (errors if it already exists). | `doc_id`, `content` (required), `note` |
-| `propose_edit` | Replace an existing page's full content. Refused for pages over 20000 characters, which can't be seen whole in one read. | `doc_id`, `new_content` (required), `note` |
+| `propose_edit` | Replace an existing page's full content. Refused unless the run has read the whole current page (a partial view is not enough), and for pages over 20000 characters - change part of a page with the section or passage tools instead. | `doc_id`, `new_content` (required), `note` |
 | `propose_append` | Append a block to the end of an existing page. | `doc_id`, `content` (required), `note` |
 | `propose_delete` | Delete a page. Links to it from other pages stay and become unresolved. | `doc_id` (required), `note` |
 | `propose_move` | Move or rename a page; links to it from other pages are rewritten to follow. | `doc_id`, `new_doc_id` (required), `note` |

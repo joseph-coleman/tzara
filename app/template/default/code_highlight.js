@@ -89,6 +89,11 @@
       if (preElement.closest('div.codehilite')) {
         return;
       }
+      // Transcript text is verbatim model I/O, not code: an unlabeled block
+      // would highlight as python, one server render per block.
+      if (preElement.closest('.callout[data-callout="trace"]')) {
+        return;
+      }
 
       highlightCodeBlock(preElement);
     });

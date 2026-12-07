@@ -35,6 +35,12 @@ class ChatStreamChunk:
     # Server-side breakdown when reported: prompt_n/prompt_ms (tokens actually
     # processed, i.e. not from cache) and predicted_n/predicted_ms (generation).
     timings: dict | None = None
+    # Analysis channel for this turn, final chunk only. The agent loop carries it
+    # on the turn's tool-call messages so the model keeps its plan across steps.
+    reasoning: str | None = None
+    # This chunk's slice of the analysis channel, intermediate chunks only: lets
+    # callers show reasoning as it streams. `reasoning` stays the authoritative whole.
+    reasoning_delta: str | None = None
 
 
 def _extract_raw_from_tool_call_error(message: str) -> str:
@@ -127,6 +133,9 @@ class NativeLLMManager:
         # finish_reason}. Process-wide, so concurrent callers can see each other's;
         # tool streams carry their own copy on the final ChatStreamChunk instead.
         self.last_usage: dict = {}
+        # Reasoning returned by the most recent generate() call, or None. Same
+        # process-wide caveat as last_usage; read it right after your own call.
+        self.last_reasoning: str | None = None
 
     def touch(self):
         """Record a timestamp of user activity (cheap, called on page views)."""
@@ -176,11 +185,13 @@ class NativeLLMManager:
         """Generate a response. Auto-updates activity timer. `max_tokens` caps the
         response length (Ollama's num_predict) when set."""
         self.touch()
+        self.last_reasoning = None
         options = {"num_predict": max_tokens} if max_tokens else None
         result = await self.client.generate(
             model=self.model, prompt=prompt, keep_alive=self.keep_alive, options=options,
         )
         self.last_usage = _native_usage(result)
+        self.last_reasoning = result.get("thinking") or None
         return result["response"]
 
     async def aclose(self):
@@ -463,7 +474,8 @@ class NativeLLMManager:
 
         Yields ChatStreamChunk objects. Intermediate chunks carry content
         tokens; the final chunk (done=True) may carry tool_calls if the
-        model decided to call a tool.
+        model decided to call a tool, and `reasoning` when think is on. The
+        agent loop sends it back as the native `thinking` message field.
         """
         self.touch()
         msgs = []
@@ -480,10 +492,13 @@ class NativeLLMManager:
             kwargs["think"] = bool(think)
         stream = await self.client.chat(**kwargs)
         accumulated_tool_calls = []
+        reasoning = ""
         try:
             async for chunk in stream:
                 msg = chunk.get("message", {})
                 token = msg.get("content", "") or ""
+                thinking = msg.get("thinking") or ""
+                reasoning += thinking
                 is_done = chunk.get("done", False)
                 if msg.get("tool_calls"):
                     accumulated_tool_calls.extend(msg["tool_calls"])
@@ -494,6 +509,8 @@ class NativeLLMManager:
                     token=token,
                     done=is_done,
                     tool_calls=accumulated_tool_calls if is_done and accumulated_tool_calls else None,
+                    reasoning=(reasoning or None) if is_done else None,
+                    reasoning_delta=(thinking or None) if not is_done else None,
                     **usage,
                 )
         except ollama.ResponseError as e:

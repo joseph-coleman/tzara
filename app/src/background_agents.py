@@ -73,7 +73,13 @@ from config import (
     LLM_SUMMARY_INPUT_FRACTION,
     LLM_URL,
 )
-from src.agent_capabilities import uses_ledgers
+from src.agent_capabilities import (
+    note_result_cut,
+    read_window_chars,
+    reset_read_context,
+    set_read_context,
+    uses_ledgers,
+)
 from src.agent_runner import (
     MAX_AGENT_ITERATIONS,
     MAX_STEPS_SENTINEL,
@@ -91,6 +97,7 @@ from src.llm_manager import NativeLLMManager
 from src import llm_backend
 from src.llm_backend import create_llm_backend
 from src import timefmt
+from src.transcript import TranscriptRecorder, render_transcript_md
 
 logger = logging.getLogger("background_agents")
 
@@ -167,6 +174,7 @@ class BackgroundAgent:
     custom_tool_names: set = field(default_factory=set)
     mode: str = "propose"   # autonomy ceiling from the blessed file (write_gate.gated_write)
     log: bool = False       # opt-in (`log:` frontmatter): write a per-run log page
+    log_verbose: bool = False  # `log: verbose`: the log page also carries the full transcript
     output_rel: str = ""    # vault-relative path of the persistent output page (human-facing report)
     memory: bool = False    # opt-in (`memory:` frontmatter): reserved memory turn + injection
     memory_prompt: str = ""  # `# Memory Prompt` body; "" = the shared default
@@ -681,7 +689,8 @@ def _transcript_tail(messages: list[dict], max_chars: int) -> str:
 
 
 async def ledger_ops_from_run(book: dict, messages: list[dict], note: str,
-                              llm_mgr, label: str = "") -> list[dict]:
+                              llm_mgr, label: str = "",
+                              recorder: TranscriptRecorder | None = None) -> list[dict]:
     """Memory step, call 2: a tool-only turn that decides what to record.
 
     Returns ops for apply_ledger_ops; performs NO writes, so the agent path can
@@ -714,13 +723,16 @@ async def ledger_ops_from_run(book: dict, messages: list[dict], note: str,
     spec = _registry()["remember"]
     tool_defs = [spec["def"]]
 
-    calls, stream_error = None, None
+    calls, stream_error, final, text, t0 = None, None, None, "", 0.0
     stream = llm_mgr.chat_stream_with_tools(
         [{"role": "user", "content": prompt}], tool_defs, think=False)
     try:
         async with get_llm_gate("agent:ledger"):
+            t0 = time.monotonic()
             async for chunk in stream:
+                text += chunk.token or ""
                 if chunk.done:
+                    final = chunk
                     calls, stream_error = chunk.tool_calls, chunk.error
                     break
     finally:
@@ -730,6 +742,20 @@ async def ledger_ops_from_run(book: dict, messages: list[dict], note: str,
             pass
     if stream_error:
         logger.warning("ledger turn for %s ended abnormally: %s", label, stream_error)
+    if recorder is not None:
+        sections = [("Prompt", prompt),
+                    ("Reasoning", getattr(final, "reasoning", None))]
+        if text.strip():
+            sections.append(("Text", text))
+        sections.append(("Tool calls", json.dumps(calls, indent=2, ensure_ascii=False,
+                                                  default=str) if calls else None))
+        recorder.reserved_turn(
+            "Ledger turn", error=stream_error, sections=sections,
+            note="Memory step, call 2: one call offered only `remember`, after the "
+                 "memory note is written. The model never sees the result.",
+            usage={k: getattr(final, k, None)
+                   for k in ("prompt_tokens", "completion_tokens", "finish_reason")},
+            llm_ms=(time.monotonic() - t0) * 1000 if t0 else None)
 
     ops = []
     for tc in calls or []:
@@ -751,8 +777,8 @@ async def ledger_ops_from_run(book: dict, messages: list[dict], note: str,
 
 
 async def _record_ledgers_from_run(agent: BackgroundAgent, vault_id: str,
-                                   messages: list[dict], note: str,
-                                   llm_mgr) -> list[str]:
+                                   messages: list[dict], note: str, llm_mgr,
+                                   recorder: TranscriptRecorder | None = None) -> list[str]:
     """Agent-side call 2: decide what to record, then record it.
 
     The BACKSTOP half of ledger recording. An agent granted `remember` records as
@@ -764,7 +790,8 @@ async def _record_ledgers_from_run(agent: BackgroundAgent, vault_id: str,
     """
     book = read_agent_ledgers(vault_id, agent.owner)
     ops = await ledger_ops_from_run(
-        book, messages, note, llm_mgr, label=f"{agent.name}:{vault_id}")
+        book, messages, note, llm_mgr, label=f"{agent.name}:{vault_id}",
+        recorder=recorder)
     if not ops:
         return []
     return await apply_ledger_ops(vault_id, agent.owner, ops)
@@ -800,8 +827,34 @@ async def summary_input_ctx(llm_mgr, timeout_s: float) -> int:
     return max(1, min(affordable, ctx))
 
 
+def _record_summary_turn(recorder: TranscriptRecorder | None, name: str, purpose: str,
+                         instruction: str, sent: list[dict], messages: list[dict],
+                         llm_mgr, text: str, llm_ms: float,
+                         error: str | None = None) -> None:
+    """Add one summarize_conversation call to a `log: verbose` transcript. The
+    conversation it was given is the transcript's own steps, so only its size is
+    stated, not repeated."""
+    if recorder is None:
+        return
+    trimmed = "" if len(sent) == len(messages) else ", oldest trimmed to fit"
+    recorder.reserved_turn(
+        name, error=error, llm_ms=llm_ms,
+        note=(f"{purpose} One tool-free call after the loop. The model got this "
+              f"instruction followed by the run's conversation as plain text "
+              f"({len(sent)} of {len(messages)} messages{trimmed}), and no "
+              f"system prompt."),
+        sections=[("Instruction", instruction),
+                  ("Reasoning", None if error else getattr(llm_mgr, "last_reasoning", None)),
+                  ("Output", text)],
+        usage=None if error else getattr(llm_mgr, "last_usage", None))
+
+
+_REPORT_PURPOSE = "The loop ended without a final message, so a report was requested."
+
+
 async def _generate_run_report(agent: BackgroundAgent, vault_id: str,
-                               messages: list[dict], llm_mgr) -> str:
+                               messages: list[dict], llm_mgr,
+                               recorder: TranscriptRecorder | None = None) -> str:
     """The reserved REPORT turn: one tool-free LLM call that writes the report a
     step-exhausted run never got to.
 
@@ -849,19 +902,27 @@ async def _generate_run_report(agent: BackgroundAgent, vault_id: str,
                                        max_tokens=gen_tokens),
                 timeout=AGENT_REPORT_TURN_TIMEOUT_S,
             )
-    except Exception:           # noqa: BLE001 - see docstring
+    except Exception as e:      # noqa: BLE001 - see docstring
         logger.exception("report turn failed for %s:%s", agent.name, vault_id)
+        _record_summary_turn(recorder, "Report turn", _REPORT_PURPOSE, instruction,
+                             bounded, messages, llm_mgr, "",
+                             (time.monotonic() - t0) * 1000, error=repr(e))
         return ""
+    elapsed = time.monotonic() - t0
     # Feed the observation back: this is how the budget self-calibrates instead
     # of being tuned per machine. Only a COMPLETED call is a valid sample - a
     # timeout tells us the prompt was too big, not how fast the box is.
-    await record_prefill_rate(sent, time.monotonic() - t0)
-    return (text or "").strip()
+    await record_prefill_rate(sent, elapsed)
+    text = (text or "").strip()
+    _record_summary_turn(recorder, "Report turn", _REPORT_PURPOSE, instruction,
+                         bounded, messages, llm_mgr, text, elapsed * 1000)
+    return text
 
 
 async def _consolidate_agent_memory(agent: BackgroundAgent, vault_id: str,
                                     messages: list[dict], prior_memory_text: str,
-                                    llm_mgr) -> None:
+                                    llm_mgr,
+                                    recorder: TranscriptRecorder | None = None) -> None:
     """The reserved memory turn: one tool-free LLM call that rewrites memory.md.
 
     NEVER clobbers on failure: summarize_conversation returns "" on error/overflow
@@ -903,13 +964,23 @@ async def _consolidate_agent_memory(agent: BackgroundAgent, vault_id: str,
 
     # Labeled separately from the agent's own turns: memory consolidation is a
     # distinct kind of LLM spend, and worth being able to see on its own.
+    purpose = "Memory step, call 1: rewrites memory.md for the next run."
     async with get_llm_gate("agent:memory"):
-        text = await asyncio.wait_for(
-            summarize_conversation(bounded, instruction, llm_mgr,
-                                   max_tokens=gen_tokens),
-            timeout=AGENT_MEMORY_TURN_TIMEOUT_S,
-        )
+        t0 = time.monotonic()
+        try:
+            text = await asyncio.wait_for(
+                summarize_conversation(bounded, instruction, llm_mgr,
+                                       max_tokens=gen_tokens),
+                timeout=AGENT_MEMORY_TURN_TIMEOUT_S,
+            )
+        except Exception as e:
+            _record_summary_turn(recorder, "Memory turn", purpose, instruction,
+                                 bounded, messages, llm_mgr, "",
+                                 (time.monotonic() - t0) * 1000, error=repr(e))
+            raise
     text = (text or "").strip()
+    _record_summary_turn(recorder, "Memory turn", purpose, instruction, bounded,
+                         messages, llm_mgr, text, (time.monotonic() - t0) * 1000)
     # Hitting the ceiling means the note was cut off mid-thought, which is
     # otherwise invisible - the overflow is simply dropped at injection time.
     if text and len(text) >= inject_chars * 0.95:
@@ -932,13 +1003,16 @@ async def _consolidate_agent_memory(agent: BackgroundAgent, vault_id: str,
     # whose facts most need recording somewhere durable.
     try:
         notes = await asyncio.wait_for(
-            _record_ledgers_from_run(agent, vault_id, messages, text, llm_mgr),
+            _record_ledgers_from_run(agent, vault_id, messages, text, llm_mgr,
+                                     recorder=recorder),
             timeout=AGENT_LEDGER_TURN_TIMEOUT_S)
         if notes:
             logger.info("ledger turn for %s:%s - %s",
                         agent.name, vault_id, "; ".join(notes))
-    except Exception:           # noqa: BLE001 - never costs the run its memory
+    except Exception as e:      # noqa: BLE001 - never costs the run its memory
         logger.exception("ledger turn failed for %s:%s", agent.name, vault_id)
+        if recorder is not None:
+            recorder.reserved_turn("Ledger turn", error=repr(e))
 
 
 # ---------------------------------------------------------------------------
@@ -1023,6 +1097,13 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
     run_id = f"{agent.name}-{vault_id}-{timefmt.file_stamp()}"
     ctx_token = write_gate.set_run_context(run_id, agent.owner, agent.mode,
                                            depth=event_depth)
+    # The system sizes every read, and records what the run has been shown so a
+    # whole-page replacement can require having read the whole page.
+    try:
+        read_window = read_window_chars(await llm_mgr.get_context_length())
+    except Exception:       # noqa: BLE001 - an unknown context keeps the default window
+        read_window = read_window_chars(None)
+    read_token = set_read_context(read_window)
     # Outlives the write-gate context above: the reserved ledger turn runs after
     # the loop is torn down and its rows belong in the same log section.
     ledger_sink, ledger_token = start_ledger_activity()
@@ -1047,6 +1128,8 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
     started = time.monotonic()
     run_result = AgentRunResult()
     error: Exception | None = None
+    # `log: verbose`: keep every loop event's payload for the log page's transcript.
+    recorder = TranscriptRecorder() if agent.log_verbose else None
 
     async def _drive():
         nonlocal run_result
@@ -1078,7 +1161,11 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
             max_iterations=agent.max_iterations or MAX_AGENT_ITERATIONS,
             think=AGENT_TOOL_THINK,   # gpt-oss reasoning-channel interleave can break tool-call parsing
             log_label=f"{agent.name}:{vault_id} ",
+            # A read cut down after it ran counts only as far as the model saw it.
+            on_result_cut=note_result_cut,
         ):
+            if recorder is not None:
+                recorder.observe(evt)
             if evt["type"] == "result" and isinstance(evt["result"], AgentRunResult):
                 run_result = evt["result"]
 
@@ -1094,6 +1181,7 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
         error = e
     finally:
         write_gate.reset_run_context(ctx_token)
+        reset_read_context(read_token)
         if kernel_session is not None:
             await kernel_session.close()
 
@@ -1132,7 +1220,8 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
     # summarize, and buying an LLM call to say so is worse than the stub below.
     report_turn_used = False
     if error is None and empty_run and run_result.activity_log:
-        report = await _generate_run_report(agent, vault_id, messages, llm_mgr)
+        report = await _generate_run_report(agent, vault_id, messages, llm_mgr,
+                                            recorder=recorder)
         if len(report) >= AGENT_REPORT_MIN_CHARS:
             body, report_turn_used = report, True
             # Re-derived, not assumed: the reserved report is now this run's final
@@ -1234,7 +1323,8 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
     if agent.memory and (error is None or isinstance(error, TimeoutError) or stream_error_run):
         try:
             await _consolidate_agent_memory(
-                agent, vault_id, messages, prior_memory_text, llm_mgr)
+                agent, vault_id, messages, prior_memory_text, llm_mgr,
+                recorder=recorder)
         except Exception:       # noqa: BLE001 - memory must never fail the run
             logger.exception(
                 "memory consolidation failed for %s:%s (prior memory preserved)",
@@ -1254,13 +1344,22 @@ async def run_background_agent(agent: BackgroundAgent, vault_id: str, llm_mgr,
         # all - "recorded nothing" is itself the answer being looked for.
         show_ledgers = bool(uses_ledgers(agent.memory, agent.tool_names)
                             or ledger_during or ledger_reserved)
+        transcript_md = ""
+        if recorder is not None:
+            try:
+                transcript_md = render_transcript_md(
+                    recorder.records, system_prompt=system_prompt, kickoff=kickoff,
+                    partial=recorder.partial, reserved=recorder.reserved)
+            except Exception:   # noqa: BLE001 - a transcript must never mask the run
+                logger.exception("failed to render transcript for %s:%s",
+                                 agent.name, vault_id)
         await _write_run_log(agent, vault_id, llm_mgr, run_result, duration,
                              output_path, error or suspect_kept, run_id,
                              n_staged, n_applied,
                              trigger_events, trigger_source,
                              (ledger_during, ledger_reserved) if show_ledgers else None,
                              ledger_injection_note, report_turn_used,
-                             suspect_kept is not None)
+                             suspect_kept is not None, transcript_md)
     # Raised only after the writes above, so a kept-suspect run keeps its page,
     # memory and ledgers AND still surfaces as a failure on /manage/monitor.
     if error is None and suspect_kept is not None:
@@ -1291,7 +1390,8 @@ async def _write_run_log(agent: BackgroundAgent, vault_id: str, llm_mgr,
                          ledger_activity: tuple[list[str], list[str]] | None = None,
                          ledger_injection: str = "",
                          report_turn_used: bool = False,
-                         suspect_kept: bool = False) -> None:
+                         suspect_kept: bool = False,
+                         transcript: str = "") -> None:
     """Per-run log page (crude store-full rendering; view-layer collapsing is a
     later refinement). Log failures must never mask the run's own outcome."""
     from src.events import format_trigger_summary   # lazy: import cycle
@@ -1364,6 +1464,9 @@ async def _write_run_log(agent: BackgroundAgent, vault_id: str, llm_mgr,
         lines += ["", "## Error", f"```\n{error!r}\n```"]
     elif run_result.final_text:
         lines += ["", "## Final output", "", run_result.final_text]
+    # Last, so the summary above stays scannable; `log: verbose` only.
+    if transcript:
+        lines += ["", "## Transcript", "", transcript]
     try:
         await write_agent_output(vault_id, agent.owner, f"{AGENT_LOGS_SUBDIR}/{ts}.md",
                                  "\n".join(lines), title=f"Run {ts}")

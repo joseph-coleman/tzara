@@ -328,6 +328,14 @@ class DirectiveProvider(ContextProvider):
 # Provider: Cross-run memory
 # ---------------------------------------------------------------------------
 
+def _nested_section(heading: str, intro: str, body: str) -> str:
+    """A `## heading` section whose body's own headings nest beneath it, so a
+    remembered `## Next run` or a ledger's `## Pages created` cannot read as a
+    sibling of the prompt's own sections."""
+    from src.md_sections import nest_headings
+    return f"## {heading}\n{intro}\n\n{nest_headings(body, 2)}"
+
+
 class MemoryProvider(ContextProvider):
     """Cross-run memory injected into the system prompt.
 
@@ -383,7 +391,7 @@ class MemoryProvider(ContextProvider):
     def render(self, remaining_budget_tokens: int) -> str | None:
         if not self.text:
             return None
-        return f"\n## {self.heading}\n{self.intro}\n\n{self.text}"
+        return _nested_section(self.heading, self.intro, self.text)
 
     def is_enabled(self) -> bool:
         return bool(self.text)
@@ -453,7 +461,7 @@ class LedgerProvider(ContextProvider):
         intro = self.intro
         if self.stubbed:
             intro = f"{intro}\n\n{self.STUB_NOTE}"
-        return f"\n## {self.heading}\n{intro}\n\n{self.text}"
+        return _nested_section(self.heading, intro, self.text)
 
     def is_enabled(self) -> bool:
         return bool(self.text)
@@ -565,6 +573,11 @@ def assemble_system_prompt(
     content as data, not instructions. This makes the trust boundary between
     operator-controlled prompt text and user-controlled document text
     explicit to the model.
+
+    Sections are separated by exactly one blank line, whatever newlines a
+    provider's text starts or ends with, so a section that ends mid-line (a
+    stripped ledger, a directive with no trailing newline) cannot run into the
+    next section's heading.
     """
     active = sorted(
         [p for p in providers if p.is_enabled()],
@@ -593,7 +606,7 @@ def assemble_system_prompt(
         else:
             logger.info("context [%s/%s]: skipped", provider.name, provider.kind)
 
-    prompt = ''.join(parts)
+    prompt = "\n\n".join(p.lstrip("\n").rstrip() for p in parts)
     logger.info(
         "context [assemble]: %d providers, ~%d tokens, %d chars",
         len(parts), used_tokens, len(prompt),

@@ -124,6 +124,7 @@ class AgentDef:
     mode: str = "propose"            # autonomy ceiling: propose | act-with-checkpoint
     index_output: bool = False       # opt-in RAG indexing of the OUTPUT page (not logs)
     log: bool = False                # opt-in per-run log page under _dada/{slug}/logs/
+    log_verbose: bool = False        # `log: verbose` - the log page also carries the full transcript
     memory: bool = False             # opt-in cross-run memory (reserved memory turn + injection)
     memory_prompt: str = ""          # `# Memory Prompt` body; "" = the shared default
     prompt: str = ""
@@ -234,7 +235,9 @@ def parse_agent_file(slug: str, content: str) -> AgentDef:
         except TriggerError as e:
             d.errors.append(f"bad trigger: {e}")
     d.index_output = fm.get("index_output", "").lower() in ("1", "true", "yes")
-    d.log = fm.get("log", "").lower() in ("1", "true", "yes")
+    log_raw = fm.get("log", "").lower()
+    d.log = log_raw in ("1", "true", "yes", "verbose")
+    d.log_verbose = log_raw == "verbose"
     d.memory = fm.get("memory", "").lower() in ("1", "true", "yes")
     raw_mode = fm.get("mode", "propose").strip().lower() or "propose"
     canon = _MODE_ALIASES.get(raw_mode)
@@ -560,7 +563,7 @@ def resolve_target_vaults(agent: AgentDef) -> list[str]:
 def build_background_agent(agent: AgentDef):
     """AgentDef -> the BackgroundAgent the existing runner drives. Raises
     ValueError on an invalid definition - callers surface .errors instead."""
-    from src.agent_capabilities import uses_ledgers
+    from src.agent_capabilities import implied_capabilities
     from src.background_agents import BackgroundAgent, _build_tools_text, write_agent_output
 
     if not agent.valid:
@@ -568,15 +571,12 @@ def build_background_agent(agent: AgentDef):
 
     caps = capabilities()
     granted = list(agent.capabilities)
-    # `recall` is not a vault capability - it reads the agent's OWN ledgers, the
-    # same argument that lets the reserved ledger turn write without a grant. It
-    # comes free wherever ledgers are in play, because the injected view may have
-    # had to elide rows and an agent told to call a tool it was never granted is
-    # a dead end. Granted HERE rather than at run time so _build_tools_text below
-    # sees it: the human-readable tool list and the native schemas must agree.
-    if "recall" in caps and "recall" not in granted and uses_ledgers(
-            agent.memory, agent.capabilities):
-        granted.append("recall")
+    # Tools that come with a grant (`recall` with ledgers, `read_section` with
+    # read_document). Added HERE rather than at run time so _build_tools_text
+    # below sees them: the human-readable tool list and the native schemas must
+    # agree. `recall` needs no grant for the same reason the reserved ledger turn
+    # writes without one - it touches only the agent's OWN ledgers.
+    granted += [c for c in implied_capabilities(granted, agent.memory) if c in caps]
     tool_defs = [caps[c]["def"] for c in granted]
     tool_names = set(granted)
 
@@ -613,6 +613,7 @@ def build_background_agent(agent: AgentDef):
         custom_tool_names=custom_tool_names,
         mode=agent.mode,
         log=agent.log,
+        log_verbose=agent.log_verbose,
         output_rel=owned_rel(agent.slug, agent.output),
         memory=agent.memory,
         memory_prompt=agent.memory_prompt,

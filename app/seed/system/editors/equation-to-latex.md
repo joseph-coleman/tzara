@@ -15,7 +15,7 @@ Summary: This Editor example, Equation To LaTeX, shows multiple functions can be
 
 # Prompt
 
-The user wants to convert the selected text to LaTeX. Call the tool  `equation_to_latex` and output ONLY its exact return value. No preamble, no commentary, no code fences.
+The user wants to convert the selected text to LaTeX. Call the tool  `equation_to_latex` and output ONLY its exact return value. No preamble, no commentary, no code fences. DO NOT INVENT ANYTHING. DO NOT REWRITE THE OUTPUT OF THE FUNCTION. COPY THE OUTPUT VERBATIM.
 
 # Tools
 

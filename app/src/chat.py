@@ -972,24 +972,21 @@ GLOBAL_TOOL_DEFINITIONS.append({
 # ---------------------------------------------------------------------------
 
 def _window_for_prompt(content: str, max_chars: int) -> str:
-    """Outline + head + tail of a document too large for the prompt budget. For the
-    streaming path, which has no read tools to fetch the omitted middle."""
-    outline = _build_document_outline(_parse_document_sections(content))
-    prefix = f'Document outline:\n{outline}\n\n' if outline else ''
-    room = max(0, max_chars - len(prefix))
-    head = room * 2 // 3
-    tail = room - head
-    return (prefix + content[:head]
-            + f'\n\n[... characters {head}-{len(content) - tail} of {len(content)} '
-              f'omitted: the document is too long for this model ...]\n\n'
-            + (content[-tail:] if tail else ''))
+    """The leading whole sections of a document too large for the prompt budget,
+    framed outside the text with every section's shown / not-shown status. For
+    the streaming path, which has no read tools to fetch the rest."""
+    from src.agent_capabilities import window_document
+    shown, _, _ = window_document(content, max_chars, label="the current document",
+                                  tool=None)
+    return shown
 
 
 def _build_system_prompt(title: str, document_content: str,
                          windowed: bool = False) -> str:
     """System prompt for non-tool-capable models (streaming path)."""
-    intro = ('The current document is too long to show in full. Its outline and its '
-             'beginning and end are below; say so if a question needs the omitted part.'
+    intro = ('The current document is too long to show in full. Its first sections '
+             'are below, after a list of every section saying whether it is shown; '
+             'say so if a question needs a section that is not shown.'
              if windowed else 'The full content of the current document is below:')
     return (
         f'You are a writing assistant for a personal wiki. '
@@ -1742,16 +1739,17 @@ async def _chat_response_generator_streaming(
         title = pad.title
 
         # 2. Build system prompt. No read tools on this path, so a document over
-        #    half the budget is windowed (outline + head + tail) rather than sent
-        #    whole into a request the server would silently front-truncate.
+        #    half the budget is cut to its leading whole sections (framed, see
+        #    _window_for_prompt) rather than sent whole into a request the server
+        #    would silently front-truncate.
         context_length = await llm_mgr.get_context_length()
         max_doc_chars = int((context_length - response_reserve_tokens(context_length))
                             * CHARS_PER_TOKEN * 0.5)
         windowed = len(doc_content) > max_doc_chars
         if windowed:
             doc_content = _window_for_prompt(doc_content, max_doc_chars)
-            note = ("Document too long for this model's context: showing its outline "
-                    "plus the beginning and end")
+            note = ("Document too long for this model's context: showing the sections "
+                    "that fit, from the start")
             yield f"data: {json.dumps({'activity': note})}\n\n"
         system_prompt = _build_system_prompt(title, doc_content, windowed)
 
@@ -2076,6 +2074,8 @@ async def _agent_loop(
                     run_result = res
             elif etype == "token":
                 yield f"data: {json.dumps({'token': evt['text']})}\n\n"
+            elif etype == "reasoning":
+                yield f"data: {json.dumps({'reasoning': evt['text']})}\n\n"
             elif etype == "status":
                 yield f"data: {json.dumps({'status': evt['text']})}\n\n"
             elif etype == "activity":

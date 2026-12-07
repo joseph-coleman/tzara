@@ -225,7 +225,9 @@ def parse_editor_file(slug: str, content: str) -> EditorToolDef:
     # Opt-in cross-invocation memory (mirrors agent_registry): a reserved
     # consolidation turn rewrites _dada/editors/{slug}/memory.md, re-injected next run.
     d.memory = fm.get("memory", "").lower() in ("1", "true", "yes")
-    d.log = fm.get("log", "").lower() in ("1", "true", "yes")
+    # "verbose" is the agents' transcript level; editors have no transcript yet,
+    # but it must still mean "on" rather than silently turning the log off.
+    d.log = fm.get("log", "").lower() in ("1", "true", "yes", "verbose")
 
     d.capabilities = [c.strip() for c in fm.get("capabilities", "").split(",") if c.strip()]
     disallowed = [c for c in d.capabilities if c not in EDITOR_CAPABILITIES]

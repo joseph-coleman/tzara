@@ -696,6 +696,13 @@ details.callout[open]  .callout-title-text::after {
   transform: rotate(-90deg);
 }
 
+/* Agent run-log transcripts (`log: verbose`): verbatim text in indented code,
+   wrapped so long reasoning reads without horizontal scrolling. */
+.callout[data-callout="trace"] pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /********* callouts ^^^^^^^ *******/
 /**************************************************/
 /**************************************************/
@@ -2439,6 +2446,19 @@ pre.chat-code-proposal {
     font-variant-numeric: tabular-nums;
     opacity: 0.7;
     font-size: var(--text-md);
+}
+
+/* Live reasoning under the status line; pinned to the newest text by chat.js. */
+.chat-thinking-live {
+    max-height: 8em;
+    overflow-y: auto;
+    margin-top: var(--space-xs);
+    padding-left: var(--space-sm);
+    border-left: 2px solid color-mix(in oklab, var(--fg-color) 20%, var(--bg-color));
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-style: normal;
+    font-size: var(--text-sm);
 }
 
 /* ---- Chat: activity log ----

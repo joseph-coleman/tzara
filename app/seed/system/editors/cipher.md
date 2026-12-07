@@ -11,7 +11,7 @@ Summary: This demonstrates a simple tool call that works on a selection of text 
 
 # Prompt
 
-The user wants to encode the selected text. Call the tool `rot13` and output ONLY its exact return value. No preamble, no commentary, no code fences.
+The user wants to encode the selected text. Call the tool `rot13` and output ONLY its exact return value. No preamble, no commentary, no code fences. DO NOT INVENT ANYTHING. DO NOT REWRITE THE OUTPUT OF THE FUNCTION. COPY THE OUTPUT VERBATIM.
 
 ```python
 def rot13():

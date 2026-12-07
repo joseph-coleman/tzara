@@ -372,9 +372,10 @@ function initChat(config) {
     }
     if (u.llm_ms != null) text += ' \u00b7 ' + secs(u.llm_ms);
 
-    // With a server timing breakdown the row expands; otherwise it stays one line.
+    // With reasoning, pre-tool-call text or a server timing breakdown the row
+    // expands; otherwise it stays one line.
     let entry, head;
-    if (t) {
+    if (t || u.reasoning || u.assistant_text) {
       entry = document.createElement('details');
       entry.className = 'chat-activity-entry chat-activity-trace chat-trace-usage';
       head = document.createElement('summary');
@@ -392,6 +393,20 @@ function initChat(config) {
     };
     if (u.overflow) badge('context full');
     if (u.finish_reason === 'length') badge('output limit');
+    if (u.stream_retries) badge('retried ' + u.stream_retries + '×');
+
+    const addBlock = (label, value) => {
+      const heading = document.createElement('div');
+      heading.className = 'chat-trace-label';
+      heading.textContent = label;
+      const pre = document.createElement('pre');
+      pre.className = 'chat-trace-body';
+      pre.textContent = value;
+      entry.appendChild(heading);
+      entry.appendChild(pre);
+    };
+    if (u.reasoning) addBlock('Reasoning', u.reasoning);
+    if (u.assistant_text) addBlock('Text before tool call', u.assistant_text);
 
     if (t) {
       const rate = (n, ms) => (n && ms) ? ' (' + (n / (ms / 1000)).toFixed(1) + ' tok/s)' : '';
@@ -406,10 +421,14 @@ function initChat(config) {
       }
       if (t.load_ms && t.load_ms > 50) lines.push('Model load: ' + secs(t.load_ms));
       if (u.llm_ms != null) lines.push('Wall clock: ' + secs(u.llm_ms) + ' (request to last token)');
-      const pre = document.createElement('pre');
-      pre.className = 'chat-trace-body';
-      pre.textContent = lines.join('\n');
-      entry.appendChild(pre);
+      if (u.reasoning || u.assistant_text) {
+        addBlock('Timing', lines.join('\n'));
+      } else {
+        const pre = document.createElement('pre');
+        pre.className = 'chat-trace-body';
+        pre.textContent = lines.join('\n');
+        entry.appendChild(pre);
+      }
     }
     return entry;
   }
@@ -463,6 +482,21 @@ function initChat(config) {
             const elapsed = Math.floor((Date.now() - statusStartTime) / 1000);
             timerSpan.textContent = ` (${elapsed}s)`;
           }, 1000);
+          scrollHistory(history);
+        }
+        if (evt.reasoning && assistantMsg && assistantMsg.classList.contains('chat-msg-status')) {
+          // Live analysis channel under the status line. Transient: the next status
+          // clears the bubble and the first answer token overwrites it; the step's
+          // full reasoning lands on its "Step N" row via the usage event.
+          let live = assistantMsg.querySelector('.chat-thinking-live');
+          if (!live) {
+            live = document.createElement('div');
+            live.className = 'chat-thinking-live';
+            live.appendChild(document.createTextNode(''));
+            assistantMsg.appendChild(live);
+          }
+          live.firstChild.appendData(evt.reasoning);
+          live.scrollTop = live.scrollHeight;
           scrollHistory(history);
         }
         if (evt.activity || evt.usage) {

@@ -1093,6 +1093,134 @@
       }
 
     // ====================================================================
+    // Edge attachment: auto sides + sliding anchors
+    // ====================================================================
+    // Two independent refinements of where an edge meets its nodes. Both
+    // are off by default, which is the Obsidian behaviour: the stored
+    // fromSide/toSide, at the side's midpoint.
+    //
+    // Both follow one picture: the line from one node's centre to the
+    // other's. Each end meets its own node where that line crosses the
+    // node's border.
+    //
+    //   auto sides     - pickAutoSides() re-chooses fromSide/toSide: each end
+    //                    takes the side the centre line crosses. The result
+    //                    is written back to the edge, so a saved file renders
+    //                    the same way in Obsidian.
+    //   sliding anchor - edgeAnchor() moves the attach point along its side
+    //                    to where the centre line crosses it. Render-only:
+    //                    the format has no field to store it in.
+
+    const AUTO_SIDE_HYSTERESIS = 12;  // world px from a corner within which the current side is kept
+    const ANCHOR_INSET         = 16;  // keep a slid anchor this far from a corner
+
+    function _isEdgeSide(s) {
+      return s === "left" || s === "right" || s === "top" || s === "bottom";
+    }
+
+    // The side of `rect` that a ray from its centre along (dx, dy) leaves
+    // through. Each side owns the directions between the two corner
+    // diagonals that bound it, so a tall node keeps its left/right sides
+    // for all but near-vertical directions, and a wide node its top/bottom.
+    // Same test and tie-break as pickSideVec() in the orthogonal router,
+    // which stays separate because tests/orthobench.js slices that block
+    // on its own.
+    //
+    // `cur` adds hysteresis for live dragging: while the ray crosses within
+    // AUTO_SIDE_HYSTERESIS of a corner, the side on the other side of that
+    // corner is kept if it is the current one, so an edge doesn't flicker
+    // between the two as a node is dragged past the diagonal.
+    function _radialSide(rect, dx, dy, cur) {
+      const hw = Math.max(1, rect.width / 2), hh = Math.max(1, rect.height / 2);
+      const ax = Math.abs(dx), ay = Math.abs(dy);
+      const horiz = ax * hh > ay * hw;
+      const side = horiz ? (dx >= 0 ? "right" : "left") : (dy >= 0 ? "bottom" : "top");
+      if (!_isEdgeSide(cur) || cur === side) return side;
+      const curHoriz = cur === "left" || cur === "right";
+      if (curHoriz === horiz) return side;         // opposite side: never held
+      // Only a side the ray is heading toward can be held.
+      const faces = cur === "right" ? dx > 0 : cur === "left" ? dx < 0
+                  : cur === "bottom" ? dy > 0 : dy < 0;
+      if (!faces) return side;
+      // Distance from the crossing to the corner, along the picked side.
+      const toCorner = horiz ? hh - ay * hw / ax : hw - ax * hh / ay;
+      return toCorner < AUTO_SIDE_HYSTERESIS ? cur : side;
+    }
+
+    // The pair of sides an edge from rect `a` to rect `b` should use, as
+    // [fromSide, toSide]. Each end independently takes the side of its own
+    // rect that the centre-to-centre line crosses, so the choice follows
+    // each node's shape: a tall node and a wide one placed diagonally get
+    // e.g. right -> top, not a shared axis forced on both.
+    //
+    // `curFromSide`/`curToSide` add per-end hysteresis near corners (see
+    // _radialSide).
+    function pickAutoSides(a, b, curFromSide, curToSide) {
+      const dx = (b.x + b.width  / 2) - (a.x + a.width  / 2);
+      const dy = (b.y + b.height / 2) - (a.y + a.height / 2);
+      // Coincident centres give no direction; pick a fixed pair.
+      if (dx === 0 && dy === 0) return ["right", "left"];
+      return [_radialSide(a, dx, dy, curFromSide), _radialSide(b, -dx, -dy, curToSide)];
+    }
+
+    // A side's extent along its own axis (y for left/right, x for
+    // top/bottom), pulled in from both corners so a slid anchor never lands
+    // on a corner, where the edge would appear to leave from the
+    // neighbouring side.
+    function _sideSpan(rect, side) {
+      const vertical = side === "left" || side === "right";
+      const lo  = vertical ? rect.y : rect.x;
+      const len = vertical ? rect.height : rect.width;
+      const inset = Math.min(ANCHOR_INSET, len / 4);
+      return { lo: lo + inset, hi: lo + len - inset };
+    }
+
+    // Anchor {x, y, dx, dy} for one end of an edge: the point where it meets
+    // `rect` on `side`, and that side's outward normal. `other` is the node
+    // at the far end.
+    //
+    // With `slide` false, or for a self-loop, this is the side's midpoint.
+    // With `slide` true it is where the line from this node's centre to the
+    // other's crosses the side, kept ANCHOR_INSET off the corners. When the
+    // side is the one that line leaves through (as auto sides guarantees),
+    // both ends sit on the same centre line: the straight route draws
+    // exactly that line, and edges fanning out of one node keep the angular
+    // order of their targets, so they don't cross at the node.
+    //
+    // A side the line doesn't cross (stored sides that face away from the
+    // other node) gets its corner nearest the other node, which is also
+    // where the crossing tends as the line swings off the side, so the
+    // anchor stays continuous while a node is dragged.
+    function edgeAnchor(rect, side, other, slide) {
+      if (!_isEdgeSide(side)) {
+        // Both sides are optional in the format. An unsided end meets the
+        // node at its centre with no direction; see resolveOrthoAnchor.
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, dx: 0, dy: 0 };
+      }
+      const mid = rectSidePoint(rect, side);
+      if (!slide || !other || other === rect) return mid;
+
+      const vertical = side === "left" || side === "right";
+      const cx = rect.x + rect.width / 2, cy = rect.y + rect.height / 2;
+      const ox = other.x + other.width / 2, oy = other.y + other.height / 2;
+      // How far the other centre lies in front of the side (along its
+      // outward normal), and how far along it.
+      const toward = vertical ? (ox - cx) * mid.dx : (oy - cy) * mid.dy;
+      const along  = vertical ? oy - cy : ox - cx;
+      const half   = vertical ? rect.width / 2 : rect.height / 2;
+      const c0     = vertical ? cy : cx;
+      let aim;
+      if (toward > 0)     aim = c0 + along * half / toward;
+      else if (along > 0) aim = Infinity;
+      else if (along < 0) aim = -Infinity;
+      else                aim = c0;
+      const span = _sideSpan(rect, side);
+      const t = Math.max(span.lo, Math.min(span.hi, aim));
+      return vertical ? { x: mid.x, y: t, dx: mid.dx, dy: mid.dy }
+                      : { x: t, y: mid.y, dx: mid.dx, dy: mid.dy };
+    }
+
+    // ====================================================================
     // Orthogonal ("circuit board") edge routing
     // ====================================================================
     // Every renderer that draws an orthogonal edge routes through
@@ -3090,12 +3218,15 @@
           }
         }
 
-        // Re-pin every drawing_container child that follows this node
-        // (badge + decorations). Callers used to pair the two refreshes by
-        // hand at every move/resize site; this is the single hook to use.
+        // Re-pin everything that follows this node's geometry: the
+        // drawing_container children (badge + decorations), and - under
+        // edgeAttachment({ autoSides }) - the sides of its edges. Callers
+        // used to pair these refreshes by hand at every move/resize site;
+        // this is the single hook to use.
         _refreshAttached() {
           this._refreshBadgePosition();
           this._refreshDecorationPositions();
+          this.parent._noteNodeGeometry(this);
         }
 
         // Host-provided DOM widget. Replaces any prior widget on this node.
@@ -3217,6 +3348,13 @@
       // Valid anchor sides (used by setFromSide/setToSide).
       const EDGE_SIDES = new Set(["left", "right", "top", "bottom"]);
 
+      // Valid edgeAttachment({ anchor }) / edge.style({ anchor }) values.
+      const EDGE_ANCHOR_MODES = new Set(["midpoint", "slide"]);
+
+      // Valid canvas.edgeRoute() / edge.style({ route }) values. 'straight'
+      // is a bezier with no bend (see CanvasEdge._routeControls).
+      const EDGE_ROUTES = new Set(["bezier", "straight", "orthogonal"]);
+
       //////////////////////////////////////////////////////////////////////////////////
       // CanvasEdge ///////////////////////////////////////////////////////////////////
       ////////////////////////////////////////////////////////////////////////////////
@@ -3290,32 +3428,27 @@
         }
 
 
-        rectEdgePoint(n, which_side = "from") {
-          /*
-            returns the midpoint of a connecting nodes side, which indicates
-            where this edge connects to, and then an endpoint of the edge path
-          */
+        // The two anchors {x, y, dx, dy} the edge runs between: where it
+        // meets each node, and the outward normal of the side there. Every
+        // renderer (stroke, hit path, SVG export, bounds) routes through
+        // here, so a sliding anchor moves all of them together.
+        _anchors(fromNode, toNode) {
+          // Settle any auto-side re-pick a node move has queued, so the
+          // sides read below match the nodes' current positions.
+          this.parent._sweepAutoSides();
+          const slide = this._slides();
+          return {
+            start: edgeAnchor(fromNode, this.fromSide, toNode,   slide),
+            end:   edgeAnchor(toNode,   this.toSide,   fromNode, slide),
+          };
+        }
 
-          const cx = n.x + n.width / 2, cy = n.y + n.height / 2;
-
-          if (which_side == "from") {
-            var edge_side = this.fromSide;
-          } else {
-            var edge_side = this.toSide;
-          }
-
-          var dx = edge_side === "left" ? -1 : edge_side === "right" ? 1 : 0;
-          var dy = edge_side === "top" ? -1 : edge_side === "bottom" ? 1 : 0;
-
-          // var dx = n.fromSide === 'left' ? -n.width / 2 : n.fromSide === 'right' ? n.width / 2 : 0;
-          // var dy = n.fromSide === 'top' ? -n.height / 2 : n.fromSide === 'bottom' ? n.height / 2 : 0;
-
-
-          // const dx = target.x - cx, dy = target.y - cy;
-          // const absDx = Math.abs(dx), absDy = Math.abs(dy);
-          // const hw = rect.width / 2, hh = rect.height / 2;
-          // if (absDx / hw > absDy / hh) return { x: cx + (dx > 0 ? hw : -hw), y: cy + dy * hw / absDx };
-          return { x: cx + dx * n.width / 2, y: cy  + dy * n.height / 2 , dx:dx, dy:dy, w: n.width, h: n.height};
+        // Whether this edge's anchors slide along their sides: the edge's
+        // own style({ anchor }) override when set, else the canvas setting.
+        _slides() {
+          const O = this._styleOverrides;
+          const own = (O && EDGE_ANCHOR_MODES.has(O.anchor)) ? O.anchor : null;
+          return (own || this.parent._edgeAnchor) === 'slide';
         }
 
         hitEdge(x,y){
@@ -3409,12 +3542,29 @@
         // curve and the queried curve cannot drift.
         _computeBezierPath() {
           const { from: fromNode, to: toNode } = this.endpoints();
-          const start = this.rectEdgePoint(fromNode, "from");
-          const end   = this.rectEdgePoint(toNode,   "to");
+          const { start, end } = this._anchors(fromNode, toNode);
           const O = this._styleOverrides;
           const curvature = (O && O.curvature != null) ? O.curvature : 1;
-          const { ctrl1, ctrl2 } = CanvasEdge._bezierControls(start, end, curvature);
+          const { ctrl1, ctrl2 } = CanvasEdge._routeControls(this._route(), start, end, curvature);
           return { start, end, ctrl1, ctrl2 };
+        }
+
+        // Control points for a route drawn as a bezier. 'straight' is the
+        // bezier with no bend. Its control points sit at the thirds of the
+        // line rather than on the endpoints (which is what curvature 0
+        // gives): the same line, but evenly parameterised, so tangentAt()
+        // is never zero at the ends. Any other route uses the curve, with
+        // `curvature` applied. ('orthogonal' only gets here through
+        // getBezierPath(), which returns the curve on purpose.)
+        static _routeControls(route, start, end, curvature) {
+          if (route === 'straight') {
+            const dx = end.x - start.x, dy = end.y - start.y;
+            return {
+              ctrl1: { x: start.x + dx / 3,     y: start.y + dy / 3 },
+              ctrl2: { x: start.x + dx * 2 / 3, y: start.y + dy * 2 / 3 },
+            };
+          }
+          return CanvasEdge._bezierControls(start, end, curvature);
         }
 
         // Shrink the control-point offset for short edges so the two control
@@ -3442,11 +3592,11 @@
         // Public bezier accessor: P0/P3 are the side-anchor endpoints,
         // P1/P2 are the two control points.
         //
-        // Route-independent on purpose. Under route:'orthogonal' this still
-        // returns the curve that WOULD have been drawn, because its only
-        // consumer is camera.flyAlongEdge - and flying a camera through
-        // hard corners is jerky, so the curve is the better flight path.
-        // For the geometry actually drawn, use getPathPoints().
+        // Under route:'orthogonal' this still returns the curve that WOULD
+        // have been drawn, because its only consumer is camera.flyAlongEdge
+        // - and flying a camera through hard corners is jerky, so the curve
+        // is the better flight path. Under 'straight' it is the straight
+        // line. For the geometry actually drawn, use getPathPoints().
         getBezierPath() {
           const { start, end, ctrl1, ctrl2 } = this._computeBezierPath();
           return {
@@ -3464,11 +3614,15 @@
           return this._computePathPoints().pts.map(p => ({ x: p.x, y: p.y }));
         }
 
-        // True when this edge is routed orthogonally rather than as a bezier.
-        _isOrtho() {
+        // The route this edge is drawn with: its own style({ route }) when
+        // set, else the canvas-wide canvas.edgeRoute().
+        _route() {
           const O = this._styleOverrides;
-          return !!(O && O.route === 'orthogonal');
+          return (O && EDGE_ROUTES.has(O.route)) ? O.route : this.parent._edgeRoute;
         }
+
+        // True when this edge is routed orthogonally rather than as a bezier.
+        _isOrtho() { return this._route() === 'orthogonal'; }
 
         // The polyline that is actually stroked and hit-tested, plus the
         // `kind` the renderer needs to stroke it correctly:
@@ -3482,9 +3636,12 @@
           const { from: fromNode, to: toNode } = this.endpoints();
 
           if (this._isOrtho() && fromNode && toNode) {
-            const O = this._styleOverrides;
-            const start = resolveOrthoAnchor(this.rectEdgePoint(fromNode, "from"), fromNode, toNode);
-            const end   = resolveOrthoAnchor(this.rectEdgePoint(toNode,   "to"),   toNode,   fromNode);
+            // No overrides is normal here: the route may come from the
+            // canvas-wide edgeRoute() rather than the edge's own style().
+            const O = this._styleOverrides || {};
+            const a = this._anchors(fromNode, toNode);
+            const start = resolveOrthoAnchor(a.start, fromNode, toNode);
+            const end   = resolveOrthoAnchor(a.end,   toNode,   fromNode);
             const pts = computeOrthoRoute(start, end, {
               stub:     O.stub,
               chamfer:  O.chamfer,
@@ -3997,17 +4154,23 @@
         //   cap        - 'butt' | 'round' | 'square' for ctx.lineCap.
         //   arrowSize  - arrowhead size in screen-px (default 8).
         //   arrowStyle - 'arrow' | 'diamond' | 'dot' | 'half' (default 'arrow').
-        //   route      - 'bezier' (default) | 'orthogonal'. 'orthogonal'
-        //                replaces the curve with an axis-aligned path whose
-        //                corners are cut at 45 degrees.
+        //   route      - 'bezier' | 'straight' | 'orthogonal'. Overrides
+        //                the canvas-wide canvas.edgeRoute() (default
+        //                'bezier') for this edge. 'orthogonal' replaces
+        //                the curve with an axis-aligned path whose corners
+        //                are cut at 45 degrees.
         //   curvature  - multiplier on auto control-point strength.
         //                1 = default, 0 = straight line (control points
         //                snap to endpoints), >1 exaggerates the bend.
-        //                Ignored under route:'orthogonal'.
+        //                Only applies when the route is 'bezier'.
         //   stub       - route:'orthogonal' only. Perpendicular run off the
         //                node border before the first turn (default 24).
         //   chamfer    - route:'orthogonal' only. Length of the 45-degree
         //                corner cut (default 10); 0 gives hard right angles.
+        //   anchor     - 'midpoint' | 'slide'. Overrides the canvas-wide
+        //                edgeAttachment({ anchor }) for this edge. 'slide'
+        //                moves each end along its side to where the
+        //                centre-to-centre line crosses it.
         //
         // `stub` and `chamfer` are WORLD units, unlike the screen-px-scaled
         // `dash` / `arrowSize`: the route doubles as the hit region, and a
@@ -4158,6 +4321,20 @@
           return this;
         }
 
+        // Re-pick fromSide/toSide so each end uses the side of its node that
+        // the centre-to-centre line crosses (see pickAutoSides). This is the
+        // one-shot form of the canvas's edgeAttachment({ autoSides }) mode,
+        // for use after moving nodes programmatically. Self-loops are left
+        // alone. Goes through setEndpoints, so it is one history step and
+        // emits edgeUpdate { kind: 'endpoints' } only if a side changed.
+        pickSides() {
+          if (this.fromNode === this.toNode) return this;
+          const { from, to } = this.endpoints();
+          if (!from || !to) return this;
+          const [fromSide, toSide] = pickAutoSides(from, to);
+          return this.setEndpoints({ fromSide, toSide });
+        }
+
         // World-space bounding rect of the rendered path. Uses the cached
         // boundingBox populated by drawEdgePath; falls back to a rough
         // endpoint-to-endpoint rect if the edge has never been drawn.
@@ -4168,8 +4345,7 @@
           }
           const { from: a, to: b } = this.endpoints();
           if (!a || !b) return null;
-          const p = this.rectEdgePoint(a, "from");
-          const q = this.rectEdgePoint(b, "to");
+          const { start: p, end: q } = this._anchors(a, b);
           const x = Math.min(p.x, q.x);
           const y = Math.min(p.y, q.y);
           return { x, y, width: Math.abs(q.x - p.x), height: Math.abs(q.y - p.y) };
@@ -5072,6 +5248,36 @@
       class LayoutAPI {
         constructor(canvas) { this._c = canvas; }
 
+        // pickEdgeSides(opts) - edge.pickSides() over many edges at once:
+        // re-pick fromSide/toSide so each end uses the side its centre-to-
+        // centre line crosses. Use it after a programmatic layout to tidy edges
+        // whose sides still reflect where the nodes started. Instant (no
+        // tween), one undo step. Self-loops are left alone.
+        //   opts: edges - ids or instances (default: all edges)
+        //         nodes - only edges touching one of these nodes
+        // Returns the edges whose sides changed.
+        pickEdgeSides(opts = {}) {
+          const c = this._c;
+          let edges = c._edges.slice();
+          if (opts.edges) {
+            const ids = new Set([].concat(opts.edges).map(e => (e && typeof e === 'object') ? e.id : e));
+            edges = edges.filter(e => ids.has(e.id));
+          }
+          if (opts.nodes) {
+            const ids = new Set(c._resolveNodes(opts.nodes).map(n => n.id));
+            edges = edges.filter(e => ids.has(e.fromNode) || ids.has(e.toNode));
+          }
+          const changed = [];
+          c.batch(() => {
+            for (const e of edges) {
+              const fromSide = e.fromSide, toSide = e.toSide;
+              e.pickSides();
+              if (e.fromSide !== fromSide || e.toSide !== toSide) changed.push(e);
+            }
+          });
+          return changed;
+        }
+
         // separate(opts) - push overlapping nodes apart until every pair is
         // at least `margin` px apart on some axis (or `passes` runs out).
         // Groups are skipped: they wrap their members, so "separating" a
@@ -5954,6 +6160,7 @@
 
         toData() {
           const c = this._c;
+          c._sweepAutoSides();
           return {
             nodes: c._nodes.map(n => this._nodeToData(n)),
             edges: c._edges.map(e => this._edgeToData(e)),
@@ -6075,42 +6282,49 @@
             }
           }
 
-          c.batch(() => {
-            // -- node phase ------------------------------------------------
-            for (const nd of nodes) {
-              const cur = c.getNode(nd.id);
-              if (!cur) { c.createNode(nd); report.nodes.added.push(nd.id); continue; }
-              const diff = this._diffNode(cur, nd);
-              if (!diff.changed) continue;
-              if (diff.hard) {
-                // type / group label / background / accessibility can't change
-                // in place - replace the single node, preserving its id. Its
-                // incident edges are dropped by deleteNode and re-created below.
-                c.deleteNode(cur);
-                c.createNode(nd);
-                report.nodes.replaced.push(nd.id);
-              } else {
-                this._applyNodeUpdate(cur, diff);
-                report.nodes.updated.push(nd.id);
+          // The incoming sides are authoritative: under autoSides, the node
+          // moves below must not re-pick sides over the incoming edges.
+          c._autoSideHold++;
+          try {
+            c.batch(() => {
+              // -- node phase ------------------------------------------------
+              for (const nd of nodes) {
+                const cur = c.getNode(nd.id);
+                if (!cur) { c.createNode(nd); report.nodes.added.push(nd.id); continue; }
+                const diff = this._diffNode(cur, nd);
+                if (!diff.changed) continue;
+                if (diff.hard) {
+                  // type / group label / background / accessibility can't change
+                  // in place - replace the single node, preserving its id. Its
+                  // incident edges are dropped by deleteNode and re-created below.
+                  c.deleteNode(cur);
+                  c.createNode(nd);
+                  report.nodes.replaced.push(nd.id);
+                } else {
+                  this._applyNodeUpdate(cur, diff);
+                  report.nodes.updated.push(nd.id);
+                }
               }
-            }
-            if (removeMissing) {
-              for (const n of c._nodes.slice()) {
-                if (!inNodes.has(n.id)) { c.deleteNode(n); report.nodes.removed.push(n.id); }
+              if (removeMissing) {
+                for (const n of c._nodes.slice()) {
+                  if (!inNodes.has(n.id)) { c.deleteNode(n); report.nodes.removed.push(n.id); }
+                }
               }
-            }
-            // -- edge phase (endpoints now exist) --------------------------
-            for (const ed of edges) {
-              const cur = c.getEdge(ed.id);
-              if (!cur) { c.createEdge(ed); report.edges.added.push(ed.id); continue; }
-              if (this._applyEdgeUpdate(cur, ed)) report.edges.updated.push(ed.id);
-            }
-            if (removeMissing) {
-              for (const e of c._edges.slice()) {
-                if (!inEdges.has(e.id)) { c.deleteEdge(e); report.edges.removed.push(e.id); }
+              // -- edge phase (endpoints now exist) --------------------------
+              for (const ed of edges) {
+                const cur = c.getEdge(ed.id);
+                if (!cur) { c.createEdge(ed); report.edges.added.push(ed.id); continue; }
+                if (this._applyEdgeUpdate(cur, ed)) report.edges.updated.push(ed.id);
               }
-            }
-          });
+              if (removeMissing) {
+                for (const e of c._edges.slice()) {
+                  if (!inEdges.has(e.id)) { c.deleteEdge(e); report.edges.removed.push(e.id); }
+                }
+              }
+            });
+          } finally {
+            c._autoSideHold--;
+          }
 
           // Restore selection/focus by id (drops removed ids; re-binds replaced
           // nodes/edges that survive under the same id).
@@ -6573,8 +6787,7 @@
             const fromNode = c.getNode(e.fromNode);
             const toNode   = c.getNode(e.toNode);
             if (!fromNode || !toNode) continue;
-            const start = e.rectEdgePoint(fromNode, "from");
-            const end   = e.rectEdgePoint(toNode,   "to");
+            const { start, end } = e._anchors(fromNode, toNode);
             const stroke = e.borderColor || '#333';
             let d;
             if (e._isOrtho()) {
@@ -6582,7 +6795,9 @@
               d = 'M ' + pts[0].x + ' ' + pts[0].y;
               for (let i = 1; i < pts.length; i++) d += ' L ' + pts[i].x + ' ' + pts[i].y;
             } else {
-              const { ctrl1: c1, ctrl2: c2 } = CanvasEdge._bezierControls(start, end);
+              // Same control points as on screen: route ('straight') and
+              // the edge's own curvature included.
+              const { ctrl1: c1, ctrl2: c2 } = e._computeBezierPath();
               d = 'M ' + start.x + ' ' + start.y
                 + ' C ' + c1.x + ' ' + c1.y + ', ' + c2.x + ' ' + c2.y
                 + ', ' + end.x + ' ' + end.y;
@@ -7022,6 +7237,9 @@
           c._resetA11yMirror();
           c._nodes = [];
           c._edges = [];
+          // The snapshot's sides are what was committed; nothing queued
+          // against the old edge instances may be applied over them.
+          c._dropAutoSides();
           c.selectedNodes = [];
           c.selectedEdge = null;
           c._clickedEdge = null;
@@ -7104,6 +7322,12 @@
           this._tb = tb;
           this._kind = kind;   // 'canvas' | 'node' | 'edge'
           this._buttons = new Map();
+          // What the host changed, so _replayHostChanges can put it back
+          // when a permission change rebuilds the toolbar from scratch:
+          // buttons it added (key -> { section, opts }, in order) and
+          // built-in buttons it removed.
+          this._hostAdded = new Map();
+          this._hostRemoved = new Set();
         }
 
         // Whether the toolbar is user-allowed to render. For floating toolbars
@@ -7138,6 +7362,7 @@
             section.panel.classList.add("tc-panel");
           }
           this._tb._addSection(section, opts);
+          this._hostAdded.set(spec.key, { section, opts });
           const handle = new ToolbarButton(this, spec.key);
           this._buttons.set(spec.key, handle);
           // Evaluate a function `enabled` predicate immediately so the new
@@ -7146,10 +7371,28 @@
           return handle;
         }
 
+        // A removed built-in button stays removed across rebuilds, even one
+        // that isn't showing right now (e.g. Save on a read-only canvas).
         removeButton(key) {
           const ok = this._tb._removeSection(key);
           if (ok) this._buttons.delete(key);
+          if (this._hostAdded.has(key)) this._hostAdded.delete(key);
+          else this._hostRemoved.add(key);
           return ok;
+        }
+
+        // Re-apply the host's removeButton/addButton calls to a freshly
+        // built toolbar. Removals go first so a host button can reuse the
+        // key of a built-in one it removed.
+        _replayHostChanges() {
+          const tb = this._tb;
+          for (const key of this._hostRemoved) tb._removeSection(key);
+          for (const [key, { section, opts }] of this._hostAdded) {
+            if (tb._triggers[key]) continue;
+            if (section.panel) section.panel.classList.remove("active");
+            tb._addSection(section, opts);
+          }
+          this.refresh();
         }
 
         getButton(key) {
@@ -7231,9 +7474,215 @@
         }
       }
 
-      // canvas.ui - top-level UI namespace. Currently only owns .toolbar, but
-      // exists as a namespace so future UI surfaces (overlays, status, etc.)
-      // can slot in here.
+      // Built-in settings panel rows, keyed by the names hosts list in the
+      // settingsPanel option. A row is { label, type: 'toggle' | 'select',
+      // options? (select only), get(canvas), set(value, canvas),
+      // permission? }. `permission` lists the permission keys the setting
+      // matters for; the row is shown while at least one of them is
+      // granted. Rows with no permission (display preferences) always show.
+      const SETTINGS_ROWS = Object.freeze({
+        createNodeOnDrop: {
+          label: "Create node on drop", type: "toggle", permission: ["createNode"],
+          get: (c) => c.createNodeOnDrop,
+          set: (v, c) => { c.createNodeOnDrop = v; },
+        },
+        snapToNodes: {
+          label: "Node alignment", type: "toggle", permission: ["dragNode"],
+          get: (c) => c.snapToNodes,
+          set: (v, c) => {
+            c.snapToNodes = v;
+            if (!v) { c._activeGuides = []; c.requestDraw(); }
+          },
+        },
+        snapToGrid: {
+          label: "Snap to grid", type: "toggle", permission: ["dragNode", "resizeNode"],
+          get: (c) => c.snapToGrid,
+          set: (v, c) => { c.snapToGrid = v; },
+        },
+        showGrid: {
+          label: "Show grid", type: "select",
+          options: [
+            { value: "off",   label: "Off" },
+            { value: "lines", label: "Lines" },
+            { value: "dots",  label: "Dots" },
+          ],
+          get: (c) => c.showGrid,
+          set: (v, c) => { c.setGrid(v); },
+        },
+        gridSize: {
+          label: "Grid size", type: "select",
+          options: [
+            { value: 10, label: "10 px" },
+            { value: 20, label: "20 px" },
+            { value: 40, label: "40 px" },
+          ],
+          get: (c) => c.gridSize,
+          set: (v, c) => { c.setGrid(null, { size: v }); },
+        },
+        gridMajorEvery: {
+          label: "Major grid lines", type: "select",
+          options: [
+            { value: 0,  label: "Off" },
+            { value: 4,  label: "Every 4" },
+            { value: 5,  label: "Every 5" },
+            { value: 10, label: "Every 10" },
+          ],
+          get: (c) => c.gridMajorEvery,
+          set: (v, c) => { c.setGrid(null, { majorEvery: v }); },
+        },
+        autoEdgeSides: {
+          label: "Auto edge sides", type: "toggle", permission: ["dragNode", "resizeNode"],
+          get: (c) => c._edgeAutoSides,
+          set: (v, c) => { c.edgeAttachment({ autoSides: v }); },
+        },
+        edgeAnchor: {
+          label: "Edge anchors", type: "select",
+          options: [
+            { value: "midpoint", label: "Midpoint" },
+            { value: "slide",    label: "Sliding" },
+          ],
+          get: (c) => c._edgeAnchor,
+          set: (v, c) => { c.edgeAttachment({ anchor: v }); },
+        },
+        edgeRoute: {
+          label: "Edge style", type: "select",
+          options: [
+            { value: "bezier",     label: "Curved" },
+            { value: "straight",   label: "Straight" },
+            { value: "orthogonal", label: "Orthogonal" },
+          ],
+          get: (c) => c._edgeRoute,
+          set: (v, c) => { c.edgeRoute(v); },
+        },
+      });
+
+      // The rows a canvas gets when the host doesn't pass settingsPanel:
+      // the settings Obsidian's own canvas exposes.
+      const SETTINGS_DEFAULT_ROWS = Object.freeze(["createNodeOnDrop", "snapToNodes", "snapToGrid", "showGrid"]);
+
+      // Turn one settingsPanel entry (a built-in key, or a host row spec)
+      // into the shape the panel renders. An unknown built-in key warns and
+      // returns null, so a stale host config doesn't break init. A
+      // malformed host spec throws.
+      function normalizeSettingsRow(entry) {
+        if (typeof entry === "string") {
+          if (!Object.prototype.hasOwnProperty.call(SETTINGS_ROWS, entry)) {
+            console.warn('TzaraCanvas settingsPanel: unknown row "' + entry + '"');
+            return null;
+          }
+          return { key: entry, ...SETTINGS_ROWS[entry] };
+        }
+        if (!entry || typeof entry !== "object" || !entry.key) {
+          throw new Error("settingsPanel: a row needs a key");
+        }
+        const key = String(entry.key);
+        if (entry.type !== "toggle" && entry.type !== "select") {
+          throw new Error(`settingsPanel row "${key}": type must be 'toggle' or 'select'`);
+        }
+        if (typeof entry.get !== "function" || typeof entry.set !== "function") {
+          throw new Error(`settingsPanel row "${key}": get and set must be functions`);
+        }
+        let options;
+        if (entry.type === "select") {
+          if (!Array.isArray(entry.options) || entry.options.length === 0) {
+            throw new Error(`settingsPanel row "${key}": a select needs options`);
+          }
+          options = entry.options.map(o => (o && typeof o === "object")
+            ? { value: o.value, label: String(o.label != null ? o.label : o.value) }
+            : { value: o, label: String(o) });
+        }
+        return {
+          key,
+          label: String(entry.label != null ? entry.label : key),
+          type: entry.type,
+          options,
+          get: entry.get,
+          set: entry.set,
+          permission: entry.permission == null ? null : [].concat(entry.permission),
+        };
+      }
+
+      // Parse a whole settingsPanel list. undefined means the defaults.
+      function parseSettingsRows(list) {
+        if (list === undefined) list = SETTINGS_DEFAULT_ROWS;
+        if (!Array.isArray(list)) {
+          console.warn("TzaraCanvas settingsPanel: expected an array of rows; using the defaults");
+          list = SETTINGS_DEFAULT_ROWS;
+        }
+        const rows = [];
+        for (const entry of list) {
+          const row = normalizeSettingsRow(entry);
+          if (!row) continue;
+          if (rows.some(r => r.key === row.key)) {
+            throw new Error(`settingsPanel: row "${row.key}" is listed twice`);
+          }
+          rows.push(row);
+        }
+        return rows;
+      }
+
+      // canvas.ui.settings - which rows the settings panel (the ⚙ toolbar
+      // button) shows, in order. The list lives on the canvas rather than
+      // in the DOM, so it survives the rebuild a permission change causes.
+      // A list with no visible rows means no ⚙ button at all.
+      class SettingsPanelController {
+        constructor(canvas) { this._c = canvas; }
+
+        // Configured row keys in display order. Includes rows that are
+        // hidden right now because none of their permissions are granted.
+        listRows() { return this._c._settingsRows.map(r => r.key); }
+
+        // Add a built-in row by key, or a host row from a spec. opts:
+        // { index? | before? | after? }, as for toolbar buttons; default
+        // appends. Throws if a row with that key is already listed.
+        addRow(entry, opts = {}) {
+          const rows = this._c._settingsRows;
+          const row = normalizeSettingsRow(entry);
+          if (!row) return this;
+          if (rows.some(r => r.key === row.key)) {
+            throw new Error(`addRow: row "${row.key}" already exists`);
+          }
+          let idx = rows.length;
+          if (typeof opts.index === "number") {
+            idx = Math.max(0, Math.min(opts.index, rows.length));
+          } else if (opts.before) {
+            const i = rows.findIndex(r => r.key === opts.before);
+            if (i >= 0) idx = i;
+          } else if (opts.after) {
+            const i = rows.findIndex(r => r.key === opts.after);
+            if (i >= 0) idx = i + 1;
+          }
+          rows.splice(idx, 0, row);
+          this._c._settingsRowsChanged();
+          return this;
+        }
+
+        // Returns false if no row has that key.
+        removeRow(key) {
+          const rows = this._c._settingsRows;
+          const i = rows.findIndex(r => r.key === key);
+          if (i < 0) return false;
+          rows.splice(i, 1);
+          this._c._settingsRowsChanged();
+          return true;
+        }
+
+        // Replace the whole list; takes the same value as the settingsPanel
+        // option. No argument restores the defaults; [] removes the ⚙ button.
+        setRows(list) {
+          this._c._settingsRows = parseSettingsRows(list);
+          this._c._settingsRowsChanged();
+          return this;
+        }
+
+        // Re-read every row's value. The panel does this itself each time
+        // it opens; call it when a host row's value changes while it's open.
+        refresh() { this._c._syncSettingsPanel(); return this; }
+      }
+
+      // canvas.ui - top-level UI namespace: the three toolbars and the
+      // settings panel. Future UI surfaces (overlays, status, etc.) can
+      // slot in here.
       class UIAPI {
         constructor(canvas) {
           this._c = canvas;
@@ -7242,6 +7691,7 @@
             node:   new ToolbarController(canvas, canvas.nodeToolbar, "node"),
             edge:   new ToolbarController(canvas, canvas.edgeToolbar, "edge"),
           };
+          this.settings = new SettingsPanelController(canvas);
         }
       }
 
@@ -7426,6 +7876,29 @@
           this._initialSnapToGrid  = options.snapToGrid    !== undefined ? !!options.snapToGrid    : true;
           this._initialSnapToNodes = options.nodeAlignment !== undefined ? !!options.nodeAlignment : true;
           this._initialCreateNodeOnDrop = options.createNodeOnDrop !== undefined ? !!options.createNodeOnDrop : true;
+          // Rows of the settings panel (⚙). See SETTINGS_ROWS / canvas.ui.settings.
+          this._settingsRows = parseSettingsRows(options.settingsPanel);
+
+          // Edge attachment (see edgeAttachment()). Live auto-side re-picks
+          // are silent until the next _markDirty, which commits them as part
+          // of whatever move caused them:
+          //   _autoSideNodes - ids of nodes moved/resized since the last
+          //                    sweep; their edges get re-picked lazily.
+          //   _autoSidePrev  - edge -> {fromSide, toSide} from before the
+          //                    first re-pick since the last commit, so a
+          //                    commit can report the change and a cancelled
+          //                    resize can put it back.
+          //   _autoSideHold  - >0 while incoming data is authoritative
+          //                    (io.reconcile), which suspends re-picking.
+          const ea = (options.edgeAttachment && typeof options.edgeAttachment === "object") ? options.edgeAttachment : {};
+          this._edgeAutoSides = ea.autoSides === true;
+          this._edgeAnchor    = EDGE_ANCHOR_MODES.has(ea.anchor) ? ea.anchor : 'midpoint';
+          this._autoSideNodes = new Set();
+          this._autoSidePrev  = new Map();
+          this._autoSideHold  = 0;
+          // Canvas-wide default route for edges without their own
+          // style({ route }). See edgeRoute().
+          this._edgeRoute = EDGE_ROUTES.has(options.edgeRoute) ? options.edgeRoute : 'bezier';
 
           // Background grid + image. Grid spacing follows this.gridSize so a
           // visible grid lines up exactly with snap-to-grid targets.
@@ -7764,7 +8237,7 @@
 
         // Snap / grid settings - initialized here (before toolbar build) so
         // the settings panel can bind to them when constructed.
-        this.gridSize = 20;
+        this.gridSize = (Number.isFinite(options.gridSize) && options.gridSize > 0) ? options.gridSize : 20;
         this.snapToGrid = this._initialSnapToGrid;
         this.snapToNodes = this._initialSnapToNodes;
         this.createNodeOnDrop = this._initialCreateNodeOnDrop;
@@ -8743,15 +9216,149 @@
           }
         }
 
+        // style: 'off' | 'lines' | 'dots', or null to keep the current one.
+        // opts.size sets gridSize (the visible spacing, the snap step and
+        // the arrow-key move step); opts.majorEvery sets gridMajorEvery.
         setGrid(style, opts) {
           const allowed = { off: 1, lines: 1, dots: 1 };
-          if (!allowed[style]) return this;
-          this.showGrid = style;
+          if (style != null && !allowed[style]) return this;
+          if (style != null) this.showGrid = style;
+          if (opts && Number.isFinite(opts.size) && opts.size > 0) {
+            this.gridSize = opts.size;
+          }
           if (opts && Number.isFinite(opts.majorEvery)) {
             this.gridMajorEvery = Math.max(0, opts.majorEvery|0);
           }
+          this._syncSettingsPanel();
           if (typeof this.requestDraw === "function") this.requestDraw();
           return this;
+        }
+
+        // Canvas-wide edge attachment settings:
+        //   autoSides - boolean (default false). Whenever a node moves or
+        //               resizes, re-pick fromSide/toSide on its edges so
+        //               each end uses the side the centre-to-centre line
+        //               crosses. Self-loops are left alone. The new sides
+        //               are saved.
+        //   anchor    - 'midpoint' (default) | 'slide'. Where along its side
+        //               an edge attaches. 'slide' moves it to where the
+        //               centre-to-centre line crosses the side. Render-only;
+        //               edge.style({ anchor }) overrides it per edge.
+        // Turning autoSides on doesn't touch any edge by itself - it acts on
+        // the next move. To re-pick every edge for the current layout, call
+        // canvas.layout.pickEdgeSides().
+        //
+        //   canvas.edgeAttachment()                       - returns a copy
+        //   canvas.edgeAttachment({ autoSides: true })     - set one or both
+        //   canvas.edgeAttachment(null)                   - back to defaults
+        edgeAttachment(opts) {
+          if (arguments.length === 0) {
+            return { autoSides: this._edgeAutoSides, anchor: this._edgeAnchor };
+          }
+          if (opts === null) opts = { autoSides: false, anchor: 'midpoint' };
+          if (typeof opts !== "object") return this;
+          if (opts.autoSides !== undefined) {
+            this._edgeAutoSides = !!opts.autoSides;
+            if (!this._edgeAutoSides) this._autoSideNodes.clear();
+          }
+          if (EDGE_ANCHOR_MODES.has(opts.anchor)) this._edgeAnchor = opts.anchor;
+          this._syncSettingsPanel();
+          this.requestDraw();
+          return this;
+        }
+
+        // Canvas-wide default for how edges are drawn:
+        //   'bezier'     - curved (the default)
+        //   'straight'   - a straight line between the anchors
+        //   'orthogonal' - axis-aligned runs with 45-degree corners
+        // An edge's own style({ route }) overrides it. Render-only, like
+        // every edge.style() key: the .canvas format has no field for it.
+        //
+        //   canvas.edgeRoute()               - returns the current route
+        //   canvas.edgeRoute('orthogonal')   - set it
+        //   canvas.edgeRoute(null)           - back to 'bezier'
+        edgeRoute(route) {
+          if (arguments.length === 0) return this._edgeRoute;
+          if (route === null) route = 'bezier';
+          if (!EDGE_ROUTES.has(route)) return this;
+          this._edgeRoute = route;
+          this._syncSettingsPanel();
+          this.requestDraw();
+          return this;
+        }
+
+        // ---- auto sides (edgeAttachment({ autoSides })) -------------------
+        // A move queues the node (_noteNodeGeometry); its edges are re-picked
+        // lazily by _sweepAutoSides, which runs before anything reads edge
+        // geometry or data. Re-picks during a gesture or tween are silent so
+        // dragging stays cheap and doesn't flood listeners; _commitAutoSides
+        // (from _markDirty, i.e. when the move itself commits) reports them,
+        // and the history snapshot that commit takes includes them, so one
+        // undo restores the positions and the sides together.
+
+        _noteNodeGeometry(node) {
+          if (!this._edgeAutoSides || this._autoSideHold > 0) return;
+          this._autoSideNodes.add(node.id);
+        }
+
+        _sweepAutoSides() {
+          if (!this._autoSideNodes.size) return;
+          const moved = this._autoSideNodes;
+          this._autoSideNodes = new Set();
+          if (!this._edgeAutoSides) return;
+          let byId = null;   // getNode() is a linear scan; index once per sweep
+          for (const e of this._edges) {
+            if (e.fromNode === e.toNode) continue;
+            if (!moved.has(e.fromNode) && !moved.has(e.toNode)) continue;
+            if (!byId) {
+              byId = new Map();
+              for (const n of this._nodes) byId.set(n.id, n);
+            }
+            const a = byId.get(e.fromNode), b = byId.get(e.toNode);
+            if (!a || !b) continue;
+            const [fromSide, toSide] = pickAutoSides(a, b, e.fromSide, e.toSide);
+            if (fromSide === e.fromSide && toSide === e.toSide) continue;
+            if (!this._autoSidePrev.has(e)) {
+              this._autoSidePrev.set(e, { fromSide: e.fromSide, toSide: e.toSide });
+            }
+            e.fromSide = fromSide;
+            e.toSide = toSide;
+          }
+        }
+
+        _commitAutoSides() {
+          this._sweepAutoSides();
+          if (!this._autoSidePrev.size) return;
+          const pending = this._autoSidePrev;
+          this._autoSidePrev = new Map();
+          const live = new Set(this._edges);
+          for (const [e, p] of pending) {
+            if (!live.has(e)) continue;
+            // A drag that wanders off and comes back nets out to no change.
+            if (e.fromSide === p.fromSide && e.toSide === p.toSide) continue;
+            this._emit('edgeUpdate', {
+              edge: e, kind: 'endpoints',
+              prev: { fromNode: e.fromNode, toNode: e.toNode, fromSide: p.fromSide, toSide: p.toSide },
+            });
+          }
+        }
+
+        // Undo uncommitted re-picks. For gestures that are cancelled after
+        // putting their nodes back, e.g. Escape during a resize.
+        _revertAutoSides() {
+          this._autoSideNodes.clear();
+          for (const [e, p] of this._autoSidePrev) {
+            e.fromSide = p.fromSide;
+            e.toSide = p.toSide;
+          }
+          this._autoSidePrev.clear();
+        }
+
+        // Forget queued work without applying it. For when the edges it
+        // refers to are about to be replaced wholesale.
+        _dropAutoSides() {
+          this._autoSideNodes.clear();
+          this._autoSidePrev.clear();
         }
 
         // Canvas-wide node style defaults. Applied to every node's _dom, both
@@ -10614,75 +11221,78 @@
           };
         }
 
-        _buildSettingsPanel() {
+        // The settings rows that apply under the current permissions: a row
+        // shows when it has no permission list or any of its keys is granted.
+        _visibleSettingsRows() {
+          return this._settingsRows.filter(r => !r.permission || r.permission.some(k => this._can(k)));
+        }
+
+        // The host changed the row list (canvas.ui.settings). The ⚙ button
+        // may need to appear or disappear, so rebuild the canvas toolbar.
+        _settingsRowsChanged() {
+          if (this.toolbar) this._rebuildCanvasUI();
+        }
+
+        _buildSettingsPanel(rows) {
           const panel = document.createElement("div");
           panel.className = "tc-settings-panel";
 
-          // Inputs keyed by setting name so _syncSettingsPanel can refresh
-          // them from current canvas state (e.g. after setGrid() is called
+          // Inputs keyed by row key so _syncSettingsPanel can refresh them
+          // from current canvas state (e.g. after setGrid() is called
           // programmatically by a theme).
           const inputs = {};
 
-          const makeToggleRow = (labelText, key, getValue, onChange) => {
-            const row = document.createElement("label");
-            row.className = "tc-settings-row";
+          const makeToggleRow = (row) => {
+            const label = document.createElement("label");
+            label.className = "tc-settings-row";
             const span = document.createElement("span");
-            span.textContent = labelText;
+            span.textContent = row.label;
             const sw = document.createElement("span");
             sw.className = "tc-switch";
             const input = document.createElement("input");
             input.type = "checkbox";
-            input.checked = !!getValue();
             const slider = document.createElement("span");
             slider.className = "tc-slider";
             sw.appendChild(input);
             sw.appendChild(slider);
-            row.appendChild(span);
-            row.appendChild(sw);
-            input.addEventListener("change", () => onChange(input.checked));
-            inputs[key] = { el: input, kind: "checkbox", getValue };
-            return row;
+            label.appendChild(span);
+            label.appendChild(sw);
+            input.addEventListener("change", () => this._setSettingsRow(row, input.checked));
+            inputs[row.key] = { el: input, row };
+            return label;
           };
 
-          const makeSelectRow = (labelText, key, options, getValue, onChange) => {
-            const row = document.createElement("label");
-            row.className = "tc-settings-row";
+          // Option values may be any type (gridSize's are numbers), but a
+          // <select> only holds strings. `values` keeps the typed value of
+          // each <option>, by index, so set() gets back what get() returned.
+          const makeSelectRow = (row) => {
+            const label = document.createElement("label");
+            label.className = "tc-settings-row";
             const span = document.createElement("span");
-            span.textContent = labelText;
+            span.textContent = row.label;
             const select = document.createElement("select");
             select.className = "tc-select";
-            const current = getValue();
-            for (const opt of options) {
+            const values = [];
+            for (const opt of row.options) {
               const o = document.createElement("option");
-              o.value = opt.value;
+              o.value = String(opt.value);
               o.textContent = opt.label;
-              if (opt.value === current) o.selected = true;
               select.appendChild(o);
+              values.push(opt.value);
             }
-            row.appendChild(span);
-            row.appendChild(select);
-            select.addEventListener("change", () => onChange(select.value));
-            inputs[key] = { el: select, kind: "select", getValue };
-            return row;
+            label.appendChild(span);
+            label.appendChild(select);
+            select.addEventListener("change", () => {
+              const i = select.selectedIndex;
+              if (i >= 0) this._setSettingsRow(row, values[i]);
+            });
+            inputs[row.key] = { el: select, row, values };
+            return label;
           };
 
-          panel.appendChild(makeToggleRow("Create node on drop", "createNodeOnDrop", () => this.createNodeOnDrop, (v) => {
-            this.createNodeOnDrop = v;
-          }));
-          panel.appendChild(makeToggleRow("Node alignment", "snapToNodes", () => this.snapToNodes, (v) => {
-            this.snapToNodes = v;
-            if (!v) { this._activeGuides = []; this.requestDraw(); }
-          }));
-          panel.appendChild(makeToggleRow("Snap to grid", "snapToGrid", () => this.snapToGrid, (v) => {
-            this.snapToGrid = v;
-          }));
-          panel.appendChild(makeSelectRow("Show grid", "showGrid", [
-            { value: "off",   label: "Off" },
-            { value: "lines", label: "Lines" },
-            { value: "dots",  label: "Dots" },
-          ], () => this.showGrid, (v) => {
-            this.setGrid(v);
-          }));
+          for (const row of rows) {
+            panel.appendChild(row.type === "toggle" ? makeToggleRow(row) : makeSelectRow(row));
+          }
 
           this.container.appendChild(panel);
 
@@ -10695,12 +11305,21 @@
           this._settingsOutsideHandler = (e) => {
             if (!this._settingsPanel.open) return;
             if (panel.contains(e.target)) return;
-            if (this.toolbarSettingsButton.contains(e.target)) return;
+            if (this.toolbarSettingsButton && this.toolbarSettingsButton.contains(e.target)) return;
             this._closeSettingsPanel();
           };
           document.addEventListener("mousedown", this._settingsOutsideHandler, true);
 
           this._settingsPanel = { root: panel, open: false, inputs };
+          this._syncSettingsPanel();
+        }
+
+        // A row's set() runs host code for host rows; a throw is logged
+        // rather than left to escape from a DOM change handler.
+        _setSettingsRow(row, value) {
+          try { row.set(value, this); }
+          catch (err) { console.error(`settings row "${row.key}" set() threw:`, err); }
+          this._syncSettingsPanel();
         }
 
         _syncSettingsPanel() {
@@ -10708,18 +11327,30 @@
           if (!sp || !sp.inputs) return;
           for (const key in sp.inputs) {
             const entry = sp.inputs[key];
-            const current = entry.getValue();
-            if (entry.kind === "checkbox") {
+            let current;
+            try { current = entry.row.get(this); }
+            catch (err) { console.error(`settings row "${key}" get() threw:`, err); continue; }
+            if (entry.row.type === "toggle") {
               entry.el.checked = !!current;
-            } else if (entry.kind === "select") {
-              entry.el.value = current;
+              continue;
             }
+            // A value set outside the panel (canvas.gridSize = 25) may not
+            // be one of the row's options; add it so the select can show it.
+            let i = entry.values.findIndex(v => v === current);
+            if (i < 0 && current != null) {
+              const o = document.createElement("option");
+              o.value = String(current);
+              o.textContent = String(current);
+              entry.el.appendChild(o);
+              entry.values.push(current);
+              i = entry.values.length - 1;
+            }
+            entry.el.selectedIndex = i;
           }
         }
 
         _toggleSettingsPanel(e) {
           if (e && e.stopPropagation) e.stopPropagation();
-          if (!this._can('editNodeStyle')) return;
           if (!this._settingsPanel) return;
           if (this._settingsPanel.open) this._closeSettingsPanel();
           else this._openSettingsPanel();
@@ -10748,7 +11379,7 @@
         _closeSettingsPanel() {
           this._settingsPanel.root.classList.remove("open");
           this._settingsPanel.open = false;
-          this.toolbarSettingsButton.classList.remove("active");
+          if (this.toolbarSettingsButton) this.toolbarSettingsButton.classList.remove("active");
         }
 
         _openFilePicker(anchorEl = null) {
@@ -11050,7 +11681,11 @@
             sections.push({ key: "zoomOut", emoji: "➖", title: "Zoom Out",            action: () => this._handlers.zoomOut() });
             sections.push({ key: "reset",   emoji: "🎯", title: "Reset Zoom & Center", action: () => this._handlers.resetZoom() });
           }
-          if (this._can('editNodeStyle')) {
+          // The ⚙ button exists only while it has rows to show. Each row
+          // carries its own permission rule (see SETTINGS_ROWS), so a
+          // read-only canvas can still offer display settings like the grid.
+          const settingsRows = this._visibleSettingsRows();
+          if (settingsRows.length) {
             sections.push({ key: "settings", emoji: "⚙️", title: "Settings", action: () => this._toggleSettingsPanel() });
           }
           if (this.onSaveRequest && !this.permissions.isReadOnly()) {
@@ -11061,19 +11696,7 @@
           }
 
           this._wireToolbar(this.toolbar, sections);
-
-          // Named-property aliases for back-compat with code that reaches in
-          // to toggle visibility or read button rects. Each is only assigned
-          // when its section was built - readers must null-check.
-          this.toolbarZoomInButton       = this.toolbar._triggers.zoomIn       || null;
-          this.toolbarZoomOutButton      = this.toolbar._triggers.zoomOut      || null;
-          this.toolbarResetButton        = this.toolbar._triggers.reset        || null;
-          this.toolbarNewButton          = this.toolbar._triggers.newNode      || null;
-          this.toolbarNewFileButton      = this.toolbar._triggers.newFileNode  || null;
-          this.toolbarNewLinkButton      = this.toolbar._triggers.newLinkNode  || null;
-          this.toolbarSettingsButton     = this.toolbar._triggers.settings     || null;
-          this.toolbarSaveButton         = this.toolbar._triggers.save         || null;
-          this.toolbarResetCanvasButton  = this.toolbar._triggers.resetCanvas  || null;
+          this._refreshToolbarAliases();
           if (this.toolbarSaveButton)        this.toolbarSaveButton.style.display        = "none";
           if (this.toolbarResetCanvasButton) this.toolbarResetCanvasButton.style.display = "none";
 
@@ -11082,7 +11705,23 @@
           // File picker panel - only meaningful when createNode is allowed.
           if (this._can('createNode')) this._buildFilePicker();
           if (this._can('createNode')) this._buildLinkPicker();
-          if (this._can('editNodeStyle')) this._buildSettingsPanel();
+          if (settingsRows.length) this._buildSettingsPanel(settingsRows);
+        }
+
+        // Named-property aliases for back-compat with code that reaches in
+        // to toggle visibility or read button rects. Each is null when its
+        // button isn't on the toolbar - readers must null-check.
+        _refreshToolbarAliases() {
+          const t = this.toolbar._triggers;
+          this.toolbarZoomInButton       = t.zoomIn       || null;
+          this.toolbarZoomOutButton      = t.zoomOut      || null;
+          this.toolbarResetButton        = t.reset        || null;
+          this.toolbarNewButton          = t.newNode      || null;
+          this.toolbarNewFileButton      = t.newFileNode  || null;
+          this.toolbarNewLinkButton      = t.newLinkNode  || null;
+          this.toolbarSettingsButton     = t.settings     || null;
+          this.toolbarSaveButton         = t.save         || null;
+          this.toolbarResetCanvasButton  = t.resetCanvas  || null;
         }
 
         // Remove the canvas-level toolbar and any panels that _buildCanvasUI
@@ -11134,21 +11773,29 @@
 
         // Tear down and rebuild the canvas-level UI. Used by PermissionsAPI
         // when permissions change at runtime so the toolbar and panels match
-        // the currently-allowed operations.
+        // the currently-allowed operations, and when the host changes the
+        // settings rows. Everything the host did to the toolbar survives:
+        // hidden state, position, orientation, and added/removed buttons.
         _rebuildCanvasUI() {
-          // Preserve the visibility the host applied (via the toolbars.canvas.hidden
-          // option or ui.toolbar.canvas.hide()) so a permission flip doesn't
-          // spring a previously-hidden toolbar back into view.
           const wasHidden = !!(this.toolbar && this.toolbar.classList.contains("tc-toolbar-hidden"));
+          const settingsWasOpen = !!(this._settingsPanel && this._settingsPanel.open);
           this._destroyCanvasUI();
           this._buildCanvasUI();
           // The controller cached the prior toolbar DOM node - re-point it at
-          // the new element so subsequent show()/hide() calls land on what's
-          // actually mounted, then restore the saved visibility.
-          if (this.ui && this.ui.toolbar && this.ui.toolbar.canvas) {
-            this.ui.toolbar.canvas._tb = this.toolbar;
+          // the new element so subsequent calls land on what's actually
+          // mounted, then put the host's changes back.
+          const ctrl = this.ui && this.ui.toolbar && this.ui.toolbar.canvas;
+          if (ctrl) {
+            ctrl._tb = this.toolbar;
+            ctrl.setPosition(ctrl.position);      // also re-applies orientation
+            ctrl._replayHostChanges();
+            this._refreshToolbarAliases();
           }
           if (wasHidden && this.toolbar) this.toolbar.classList.add("tc-toolbar-hidden");
+          this._updateSaveResetButtons();
+          if (settingsWasOpen && this._settingsPanel && this.toolbarSettingsButton) {
+            this._openSettingsPanel();
+          }
         }
 
         // Back-compat: returns true iff the canvas is not fully read-only.
@@ -11624,11 +12271,14 @@
             end = { x: d.mouseX, y: d.mouseY, dx: 0, dy: 0 };
           }
           const s = this._edgePreviewStyle || {};
-          const ortho = s.route === 'orthogonal';
+          // Without its own route, the preview takes the canvas-wide one,
+          // so it looks like the edge it will commit to.
+          const route = EDGE_ROUTES.has(s.route) ? s.route : this._edgeRoute;
+          const ortho = route === 'orthogonal';
           const curvature = s.curvature != null ? s.curvature : 1;
           const { ctrl1, ctrl2 } = ortho
             ? { ctrl1: null, ctrl2: null }
-            : CanvasEdge._bezierControls(start, end, curvature);
+            : CanvasEdge._routeControls(route, start, end, curvature);
           const ctx = this.ctx;
           ctx.save();
           ctx.strokeStyle = s.stroke != null ? s.stroke : this._palette.edgePreviewColor;
@@ -12107,6 +12757,9 @@
             n._dom.style.width = s.width + "px";
             n._dom.style.height = s.height + "px";
             n._refreshAttached();
+            // Restore the sides as they were, not as re-picked for the
+            // restored geometry: they may have been set by hand.
+            this._revertAutoSides();
             this.resizing = null;
             this.resizeSides = null;
             this.requestDraw();
@@ -13109,7 +13762,12 @@
           this.edgeToolbar = tb;
         }
 
+        // The toolbar's colour panel. editNodeStyle gates it (and the edge
+        // one below; there is no separate edge permission). The
+        // programmatic node.setColor() / edge.setColor() stay ungated, like
+        // the rest of the API.
         _applyNodeColor(color) {
+          if (!this._can('editNodeStyle')) return;
           if (!this.selectedNodes.length) return;
           let anyChanged = false;
           for (const n of this.selectedNodes) {
@@ -13153,6 +13811,7 @@
         }
 
         _applyEdgeColor(color) {
+          if (!this._can('editNodeStyle')) return;
           const e = this._clickedEdge;
           if (!e) return;
           const colors = this._resolveColor(color, "edge");
@@ -13204,6 +13863,7 @@
           if (deleteTrigger) {
             deleteTrigger.style.display = this._can('deleteNode') ? "" : "none";
           }
+          this._gateColorTrigger(this.nodeToolbar);
           const onlyLinkWithUrl = this.selectedNodes.length === 1
             && first.type === "link"
             && !!first.url;
@@ -13323,8 +13983,20 @@
           if (edgeDeleteTrigger) {
             edgeDeleteTrigger.style.display = this._can('deleteNode') ? "" : "none";
           }
+          this._gateColorTrigger(this.edgeToolbar);
 
           if (this.ui) this.ui.toolbar.edge.refresh();
+        }
+
+        // Show a toolbar's colour button only while editNodeStyle is
+        // granted, and close its drawer if the permission went away with
+        // the drawer open.
+        _gateColorTrigger(tb) {
+          const trigger = tb._triggers && tb._triggers.color;
+          if (!trigger) return;
+          const allowed = this._can('editNodeStyle');
+          trigger.style.display = allowed ? "" : "none";
+          if (!allowed && tb._activeSection === "color") tb._setActive(null);
         }
 
         _updateToolbars() {
@@ -13633,6 +14305,7 @@
           this._resetA11yMirror();
           this._nodes = [];
           this._edges = [];
+          this._dropAutoSides();
           this.selectedNodes = [];
           this.selectedEdge = null;
           this._clickedEdge = null;
@@ -14095,6 +14768,9 @@
         }
 
         _markDirty() {
+          // Fold edge sides re-picked by the move being committed into this
+          // same change, before history snapshots it.
+          this._commitAutoSides();
           const wasDirty = this._isDirty;
           this._isDirty = true;
           if (!wasDirty) this._updateSaveResetButtons();
